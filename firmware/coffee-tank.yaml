@@ -1,9 +1,11 @@
 substitutions:
   devicename: coffee-tank
   friendname: Coffee Tank
-  # PHASE 2: substitute the GPIOs Richard identifies on the SH1.0 cable
-  sda_pin: GPIOXX  # CHANGE
-  scl_pin: GPIOYY  # CHANGE
+  # PHASE 2 PLACEHOLDER — these GPIOs are temporary for compile-test only.
+  # Richard will re-identify the actual SH1.0 wires with a multimeter and
+  # update both values. Avoid GPIO5/6/7/13 (touch + internal I²C bus).
+  sda_pin: GPIO15
+  scl_pin: GPIO16
   # PHASE 8: fill in after measurement (mm from sensor face to water surface)
   tank_empty_mm: "200"
   tank_full_mm: "30"
@@ -90,20 +92,22 @@ font:
     id: font_label
     size: 22
 
-# VL53L1X is not in mainline ESPHome — use external component
-# If kahrendt's fork doesn't compile, search GitHub for active forks
+# VL53L1X is not in mainline ESPHome (only VL53L0X is, as of 2025.5.2).
+# Using the m5k10/soldierkam fork — actively maintained.
+# Brief originally pointed at kahrendt/esphome@vl53l1x, which has gone stale (branch removed).
 external_components:
-  - source: github://kahrendt/esphome@vl53l1x
-    components: [vl53l1x]
+  - source: github://m5k10/vl53l1x_sensor
+    refresh: 1d
 
 sensor:
-  - platform: vl53l1x
+  - platform: vl53l1x_sensor
     i2c_id: bus_external
     address: 0x29
     name: "Tank Distance"
     id: tank_distance
     update_interval: 5s
-    long_range: false
+    # Tank is ~30–200mm; SHORT mode (up to 1.3m) gives best short-range immunity to ambient IR.
+    distance_mode: SHORT
 
   - platform: template
     name: "Tank Percent Full"

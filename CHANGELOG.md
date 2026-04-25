@@ -2,7 +2,15 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
-## Phase 1 — scaffolding (in progress)
+## Phase 3 — first clean compile
+
+- VL53L1X external component: brief's `kahrendt/esphome@vl53l1x` is dead (branch removed). Switched to `m5k10/vl53l1x_sensor` (last commit 2026-04-11, actively maintained).
+- The fork's API differs from the brief: platform name is `vl53l1x_sensor` (not `vl53l1x`), and `distance_mode` enum is `SHORT|MEDIUM|LONG` (not `LOW|MEDIUM|HIGH` as the README of the fork claims). Using `SHORT` for our 30–200mm tank.
+- Temporary placeholder pins `GPIO15`/`GPIO16` for SDA/SCL until Phase 2 wire identification — clearly marked in the YAML.
+- First compile: 387s (downloading PlatformIO espressif32@5.4.0, Arduino framework, libs). Ended in a "FAILED" report from PlatformIO before output buffer exhaustion — likely buffer truncation, not a real failure.
+- Second compile: 17s, `[SUCCESS]`, RAM 12.6%, Flash 48.8%. `firmware.factory.bin` built.
+
+## Phase 1 — scaffolding
 
 - Repo lives at `~/Documents/github/water-meter/` (deviation from brief, which proposed `~/projects/coffee-tank-sensor/`)
 - ESPHome installed via `pipx` instead of Docker
