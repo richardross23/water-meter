@@ -11,9 +11,10 @@ substitutions:
   # Full: TBD — needs measurement once the tank is filled to normal level.
   tank_empty_mm: "241"
   tank_full_mm: "30"
-  # Synchronika tank ~2.5L total, usable range ~2.0L → ~40 doubles at 50ml.
-  # Adjust if measurements suggest otherwise.
-  shots_per_full_tank: "40"
+  # Richard's tank: 2.8L. 40g espresso output per double, allow ~50g water
+  # consumed per shot accounting for puck retention. Closer to 56–70 shots
+  # depending on dose; we'll display 70 since brim-fill is the workflow.
+  shots_per_full_tank: "70"
 
 esphome:
   name: $devicename
@@ -73,29 +74,43 @@ light:
     id: back_light
     restore_mode: ALWAYS_ON
 
-# Custom palette for percentage colour states + REFILL flash.
-# These are AT MOST 24-bit values; ili9xxx maps them to the panel's 16-bit RGB565 internally.
+# Watch-face palette. Hex literals are easiest to use inline in LVGL configs;
+# named entries here only for the few we want to reference repeatedly.
 color:
-  - id: col_white
-    red: 100%
-    green: 100%
-    blue: 100%
-  - id: col_red
-    red: 100%
-    green: 5%
-    blue: 5%
-  - id: col_amber
-    red: 100%
-    green: 65%
-    blue: 0%
+  - id: col_bg
+    hex: "000000"
+  - id: col_track   # dim background arc
+    hex: "1F1F1F"
+  - id: col_text
+    hex: "E8E8E8"
+  - id: col_subtle
+    hex: "808080"
   - id: col_green
-    red: 10%
-    green: 80%
-    blue: 10%
-  - id: col_grey
-    red: 50%
-    green: 50%
-    blue: 50%
+    hex: "4CAF50"
+  - id: col_amber
+    hex: "FFC107"
+  - id: col_orange
+    hex: "FF8A1A"
+  - id: col_red
+    hex: "F44336"
+
+font:
+  # Big centre digit. Glyphs include digits, %, decimal point, colon (for shot
+  # timer "12.3" and Acaia weight "36.0g" later), and 's' (for "12.3s").
+  - file: "gfonts://Roboto@500"
+    id: font_huge
+    size: 64
+    glyphs: "0123456789%.:s "
+  # Subtitle (shots remaining, REFILL, weight). Full ASCII for flexibility.
+  - file: "gfonts://Roboto@500"
+    id: font_small
+    size: 22
+    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  # Tiny "WATER" / context label at the top of the dial.
+  - file: "gfonts://Roboto@700"
+    id: font_tiny
+    size: 14
+    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
 display:
   - platform: ili9xxx
@@ -109,60 +124,67 @@ display:
       width: 240
     rotation: 0
     color_order: BGR
-    # 500ms so the REFILL flash is visible at ~1Hz.
-    update_interval: 500ms
-    lambda: |-
-      auto pct = id(tank_pct).state;
-      auto shots = id(shots_remaining).state;
+    # LVGL drives the buffer; don't auto-clear.
+    auto_clear_enabled: false
+    update_interval: never
 
-      // ---- REFILL warning: full-screen red flash when below 15% ----
-      if (!isnan(pct) && pct < 15.0f) {
-        bool flash_on = (millis() / 500) % 2 == 0;
-        if (flash_on) {
-          it.fill(id(col_red));
-          it.printf(120,  85, id(font_big),   id(col_white), TextAlign::CENTER, "REFILL");
-          it.printf(120, 150, id(font_label), id(col_white), TextAlign::CENTER, "%.0f%%", pct);
-        } else {
-          // black background frame — text in red on black for the off-half of the flash
-          it.printf(120,  85, id(font_big),   id(col_red), TextAlign::CENTER, "REFILL");
-          it.printf(120, 150, id(font_label), id(col_red), TextAlign::CENTER, "%.0f%%", pct);
-        }
-        return;
-      }
-
-      // ---- Normal display ----
-      auto pct_color = id(col_white);
-      if (!isnan(pct)) {
-        if      (pct < 20.0f) pct_color = id(col_red);
-        else if (pct < 50.0f) pct_color = id(col_amber);
-        else                  pct_color = id(col_green);
-      } else {
-        pct_color = id(col_grey);
-      }
-
-      it.printf(120,  70, id(font_label), id(col_white), TextAlign::CENTER, "Water");
-
-      if (isnan(pct)) {
-        it.printf(120, 130, id(font_big), pct_color, TextAlign::CENTER, "--%%");
-      } else {
-        it.printf(120, 130, id(font_big), pct_color, TextAlign::CENTER, "%.0f%%", pct);
-      }
-
-      if (!isnan(shots)) {
-        it.printf(120, 185, id(font_small), id(col_white), TextAlign::CENTER,
-                  "~%.0f shots", shots);
-      }
-
-font:
-  - file: "gfonts://Roboto"
-    id: font_big
-    size: 48
-  - file: "gfonts://Roboto"
-    id: font_label
-    size: 22
-  - file: "gfonts://Roboto"
-    id: font_small
-    size: 18
+lvgl:
+  log_level: WARN
+  bg_color: col_bg
+  text_font: font_small
+  pages:
+    - id: page_water
+      width: 240
+      height: 240
+      bg_color: col_bg
+      bg_opa: COVER
+      widgets:
+        # Outer ring — water level. Apple-watch-style:
+        # - thin (12 px) arc, full 360°, starting at 12 o'clock (top)
+        # - dim track behind, band-coloured indicator on top, no knob
+        - arc:
+            id: water_arc
+            x: 0
+            y: 0
+            width: 240
+            height: 240
+            align: CENTER
+            arc_width: 12
+            arc_color: col_track
+            arc_rounded: true
+            adjustable: false
+            value: 100
+            min_value: 0
+            max_value: 100
+            # Full 360° ring. 0°=3 o'clock in LVGL; rotation rolls the
+            # start so the indicator begins at 12 o'clock and grows clockwise.
+            start_angle: 0
+            end_angle: 360
+            rotation: 270
+            indicator:
+              arc_width: 12
+              arc_color: col_green   # updated dynamically by sensor on_value
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+              border_opa: TRANSP
+              pad_all: 0
+        # Big centred percentage / shot timer.
+        - label:
+            id: pct_label
+            align: CENTER
+            y: 0
+            text: "--"
+            text_font: font_huge
+            text_color: col_text
+        # Subtitle: "~40 shots" / "REFILL" / future shot weight.
+        - label:
+            id: subtitle_label
+            align: CENTER
+            y: 60
+            text: ""
+            text_font: font_small
+            text_color: col_subtle
 
 # VL53L1X is not in mainline ESPHome (only VL53L0X is, as of 2025.5.2).
 # Using the m5k10/soldierkam fork — actively maintained.
@@ -205,6 +227,27 @@ sensor:
       if (dist_mm < full)  return 100.0f;
       if (dist_mm > empty) return 0.0f;
       return 100.0f * (empty - dist_mm) / (empty - full);
+    on_value:
+      # Drive the arc value.
+      - lvgl.arc.update:
+          id: water_arc
+          value: !lambda 'return (int) x;'
+      # Drive the big centre digit.
+      - lvgl.label.update:
+          id: pct_label
+          text: !lambda |-
+            static char buf[8];
+            snprintf(buf, sizeof(buf), "%.0f%%", x);
+            return buf;
+      # Drive the indicator-arc colour by band.
+      - lvgl.widget.update:
+          id: water_arc
+          indicator:
+            arc_color: !lambda |-
+              if (x >= 50.0f) return lv_color_hex(0x4CAF50);  // green
+              if (x >= 25.0f) return lv_color_hex(0xFFC107);  // amber
+              if (x >= 15.0f) return lv_color_hex(0xFF8A1A);  // orange
+              return lv_color_hex(0xF44336);                  // red
 
   - platform: template
     name: "Shots Remaining"
@@ -216,3 +259,24 @@ sensor:
       float pct = id(tank_pct).state;
       if (isnan(pct)) return NAN;
       return pct * (float)$shots_per_full_tank / 100.0f;
+    on_value:
+      # Subtitle text: "REFILL" when low, otherwise "~N shots".
+      - lvgl.label.update:
+          id: subtitle_label
+          text: !lambda |-
+            float pct = id(tank_pct).state;
+            static char buf[24];
+            if (!std::isnan(pct) && pct < 15.0f) {
+              snprintf(buf, sizeof(buf), "REFILL");
+            } else if (std::isnan(x)) {
+              snprintf(buf, sizeof(buf), "");
+            } else {
+              snprintf(buf, sizeof(buf), "~%.0f shots", x);
+            }
+            return buf;
+      - lvgl.label.update:
+          id: subtitle_label
+          text_color: !lambda |-
+            float pct = id(tank_pct).state;
+            if (!std::isnan(pct) && pct < 15.0f) return lv_color_hex(0xF44336);
+            return lv_color_hex(0x808080);
