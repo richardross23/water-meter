@@ -63,6 +63,12 @@ globals:
     type: float
     initial_value: '70.0f'
     restore_value: false
+  # Set true by the animation interval when tank_pct.state is NaN (sensor
+  # has been silent for >5s). Display switches to "--" / "no signal".
+  - id: tank_pct_stale
+    type: bool
+    initial_value: 'false'
+    restore_value: false
   # Touch state.
   - id: touch_start_ms
     type: uint32_t
@@ -318,11 +324,17 @@ interval:
       - lambda: |-
           float target_p = id(tank_pct).state;
           float target_s = id(shots_remaining).state;
+          // Slower easing (0.15) gives ~500ms visual settling — masks
+          // any residual jitter from the median-filtered tank_pct without
+          // being noticeably laggy on real level changes.
           if (!std::isnan(target_p)) {
-            id(animated_pct) += (target_p - id(animated_pct)) * 0.30f;
+            id(animated_pct) += (target_p - id(animated_pct)) * 0.15f;
+            id(tank_pct_stale) = false;
+          } else {
+            id(tank_pct_stale) = true;
           }
           if (!std::isnan(target_s)) {
-            id(animated_shots) += (target_s - id(animated_shots)) * 0.30f;
+            id(animated_shots) += (target_s - id(animated_shots)) * 0.15f;
           }
       - lvgl.arc.update:
           id: water_arc
@@ -334,7 +346,8 @@ interval:
             static char buf[16];
             if (s == 0) {
               // Idle: water %
-              snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+              if (id(tank_pct_stale)) snprintf(buf, sizeof(buf), "--");
+              else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
               // Done: final weight
               snprintf(buf, sizeof(buf), "%.0fg", id(current_weight_g));
@@ -361,9 +374,13 @@ interval:
             float shots = id(animated_shots);
             static char buf[32];
             if (st == 0) {
-              bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
-              if (refilling) snprintf(buf, sizeof(buf), "REFILL");
-              else           snprintf(buf, sizeof(buf), "~%.0f shots", shots);
+              if (id(tank_pct_stale)) {
+                snprintf(buf, sizeof(buf), "no signal");
+              } else {
+                bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
+                if (refilling) snprintf(buf, sizeof(buf), "REFILL");
+                else           snprintf(buf, sizeof(buf), "~%.0f shots", shots);
+              }
             } else if (st == 1) {
               snprintf(buf, sizeof(buf), "preinfusion");
             } else if (st == 2 || st == 3) {
@@ -513,7 +530,7 @@ font:
   - file: "gfonts://Roboto@500"
     id: font_huge
     size: 64
-    glyphs: "0123456789%.:sg "
+    glyphs: "0123456789%.:sg- "
   # Subtitle (shots remaining, REFILL, weight). Full ASCII for flexibility.
   - file: "gfonts://Roboto@500"
     id: font_small
@@ -648,22 +665,76 @@ sensor:
     accuracy_decimals: 0
     update_interval: 200ms
     lambda: |-
-      // m5k10 VL53L1X fork reports distance in METRES (e.g. 0.283 m).
-      // Our calibration substitutions are in millimetres, so convert.
+      // m5k10 VL53L1X fork reports distance in METRES; our substitutions
+      // are millimetres, so convert.
       //
-      // Dead-zone handling: sensor is mounted to the underside of the
-      // water hatch and Richard fills brim-full, so when full the water
-      // surface is below the VL53L1X ~30mm minimum range. In the dead
-      // zone the chip returns either tiny values (0/1/4 mm) or NaN.
-      // Treat both as 100% — accuracy at "full" doesn't matter, what
-      // matters is the empty alarm at the other end.
-      float empty = $tank_empty_mm;
-      float full  = $tank_full_mm;
+      // Noise model (observed against a partially-full tank):
+      //   - 30-40% of polls return NaN (status 0x02 = sigma fail =
+      //     specular reflection failure off the water surface).
+      //   - Valid readings are mostly tight (e.g. 91-95mm) but ~10% are
+      //     outliers up to ~10mm high.
+      //
+      // Strategy:
+      //   1. Push valid reads into a 5-sample ring buffer.
+      //   2. Take the median of the buffer's valid entries each cycle.
+      //   3. On a cycle with NaN: do nothing (the buffer's existing
+      //      valid samples carry the value forward).
+      //   4. On boot (buffer all-NaN): default to full.
+      //   5. Clamp the smoothed distance to [full, empty] → percent.
+      //
+      // This kills both the false-100% spikes (dead-zone misinterp on
+      // NaN) and the high-side outliers (median wins).
+      const float empty = $tank_empty_mm;
+      const float full  = $tank_full_mm;
+
+      // 9-sample median window. With ~40% NaN rate at 200ms cadence we
+      // average 5–6 valid samples per window — comfortably enough for a
+      // robust median.
+      static const uint8_t WIN = 9;
+      static const uint32_t STALE_MS = 5000;  // sensor silent this long -> NaN
+      static float buf[WIN] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+      static uint8_t idx = 0;
+      static uint32_t last_valid_ms = 0;
+      static bool ever_valid = false;
+
       float dist_m = id(tank_distance).state;
-      if (isnan(dist_m)) return 100.0f;
-      float dist_mm = dist_m * 1000.0f;
-      if (dist_mm < full)  return 100.0f;
-      if (dist_mm > empty) return 0.0f;
+      if (!std::isnan(dist_m)) {
+        buf[idx] = dist_m * 1000.0f;
+        idx = (idx + 1) % WIN;
+        last_valid_ms = millis();
+        ever_valid = true;
+      }
+
+      // If we've had data once but it's been silent for 5+ seconds, the
+      // sensor is genuinely lost (lid open, obstruction, hardware fail).
+      // Return NaN — the display layer will show "--" / "no signal".
+      if (ever_valid && (millis() - last_valid_ms) > STALE_MS) {
+        return NAN;
+      }
+
+      // Collect valid entries, sort, take median.
+      float vals[WIN];
+      uint8_t n = 0;
+      for (uint8_t i = 0; i < WIN; i++) {
+        if (!std::isnan(buf[i])) vals[n++] = buf[i];
+      }
+
+      float dist_mm;
+      if (n == 0) {
+        // No valid samples ever — boot state, assume dead-zone (full).
+        dist_mm = full;
+      } else {
+        // Insertion sort.
+        for (uint8_t i = 1; i < n; i++) {
+          float v = vals[i]; int8_t j = i - 1;
+          while (j >= 0 && vals[j] > v) { vals[j+1] = vals[j]; j--; }
+          vals[j+1] = v;
+        }
+        dist_mm = vals[n / 2];   // median (or upper-mid when even)
+      }
+
+      if (dist_mm < full)  dist_mm = full;
+      if (dist_mm > empty) dist_mm = empty;
       return 100.0f * (empty - dist_mm) / (empty - full);
     # All LVGL updates are driven by the animation interval below — no
     # on_value here. The interval reads tank_pct.state directly.
