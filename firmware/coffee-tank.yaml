@@ -19,6 +19,35 @@ substitutions:
 esphome:
   name: $devicename
   friendly_name: $friendname
+  # Required by the dala318/esphome-qmi8658 component (SensorLib backend).
+  platformio_options:
+    board_build.flash_mode: dio
+  on_boot:
+    # Treat boot as a motion event so the screen stays on for the first
+    # idle window. Without this, last_motion_ms is 0 and the screen-off
+    # logic could fire immediately after boot.
+    priority: -100
+    then:
+      - lambda: 'id(last_motion_ms) = millis();'
+
+# Persistent state for the IMU/backlight loop.
+globals:
+  - id: last_motion_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: prev_accel_mag
+    type: float
+    initial_value: '9.81f'   # 1g, sensor at rest with Z up
+    restore_value: false
+  - id: vibration_score
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  - id: backlight_is_on
+    type: bool
+    initial_value: 'true'
+    restore_value: false
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -32,6 +61,10 @@ logger:
   # have to be explicit.
   hardware_uart: UART0
   baud_rate: 115200
+  logs:
+    # The QMI8658 component dumps accel + temp on every poll at DEBUG.
+    qmi8658: INFO
+    sensor: INFO     # silence per-sample 'accel_x: Sending state ...'
 api:
 ota:
   - platform: esphome
@@ -73,6 +106,55 @@ light:
     name: "Display Backlight"
     id: back_light
     restore_mode: ALWAYS_ON
+    default_transition_length: 0s   # we drive transitions ourselves
+
+# Vibration-driven backlight loop.
+#
+# Algorithm: every 200ms read the accel magnitude, compare to the previous
+# sample, low-pass the absolute delta with an EMA (alpha=0.2 → ~1s settling).
+# When the smoothed score exceeds THRESHOLD, stamp `last_motion_ms`. A
+# secondary check fades the backlight on/off on transition based on whether
+# `last_motion_ms` is within the IDLE_MS window.
+interval:
+  - interval: 200ms
+    then:
+      - lambda: |-
+          // Threshold is in G (qmi8658 reports accel in G, not m/s²).
+          // Stationary noise floor is ~0.003 G; a tap or pump vibration
+          // produces |delta| in the 0.01–0.5 G range. 0.01 G threshold
+          // catches sustained vibration without false-triggering on
+          // sensor jitter.
+          const float THRESHOLD   = 0.01f;
+          const uint32_t IDLE_MS  = 5UL*60*1000;  // 5 minutes
+
+          float ax = id(accel_x).state;
+          float ay = id(accel_y).state;
+          float az = id(accel_z).state;
+          if (std::isnan(ax) || std::isnan(ay) || std::isnan(az)) return;
+
+          float mag = sqrtf(ax*ax + ay*ay + az*az);
+          float delta = fabsf(mag - id(prev_accel_mag));
+          id(prev_accel_mag) = mag;
+
+          // EMA on the |delta| signal — sustained vibration accumulates,
+          // single bumps decay back below threshold within ~1 s.
+          id(vibration_score) = id(vibration_score) * 0.8f + delta * 0.2f;
+
+          if (id(vibration_score) > THRESHOLD) {
+            id(last_motion_ms) = millis();
+          }
+
+          uint32_t since = millis() - id(last_motion_ms);
+          bool want_on = (since < IDLE_MS);
+
+          if (want_on != id(backlight_is_on)) {
+            id(backlight_is_on) = want_on;
+            auto call = id(back_light).turn_on();
+            call.set_state(want_on);
+            call.set_transition_length(want_on ? 200u : 1500u);
+            if (want_on) call.set_brightness(1.0f);
+            call.perform();
+          }
 
 # Watch-face palette. Hex literals are easiest to use inline in LVGL configs;
 # named entries here only for the few we want to reference repeatedly.
@@ -186,14 +268,37 @@ lvgl:
             text_font: font_small
             text_color: col_subtle
 
-# VL53L1X is not in mainline ESPHome (only VL53L0X is, as of 2025.5.2).
-# Using the m5k10/soldierkam fork — actively maintained.
-# Brief originally pointed at kahrendt/esphome@vl53l1x, which has gone stale (branch removed).
+# External components:
+# - VL53L1X distance sensor (m5k10 fork)
+# - QMI8658 6-axis IMU: vendored locally under firmware/components/qmi8658
+#   from github://dala318/esphome-qmi8658 with one patch — upstream pins
+#   `SPI @ 3.1.3` which PlatformIO can't resolve on darwin_arm64.
 external_components:
   - source: github://m5k10/vl53l1x_sensor
     refresh: 1d
+  - source:
+      type: local
+      path: components
+    components: [qmi8658]
 
 sensor:
+  # 6-axis IMU on the internal I²C bus — used for vibration-based
+  # backlight wake.
+  - platform: qmi8658
+    i2c_id: bus_internal
+    address: 0x6B
+    update_interval: 100ms
+    acceleration_range: 4G
+    acceleration_x:
+      id: accel_x
+      internal: true
+    acceleration_y:
+      id: accel_y
+      internal: true
+    acceleration_z:
+      id: accel_z
+      internal: true
+
   - platform: vl53l1x_sensor
     i2c_id: bus_external
     address: 0x29
