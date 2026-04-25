@@ -48,11 +48,29 @@ globals:
     type: bool
     initial_value: 'true'
     restore_value: false
+  # Eased mirrors of tank_pct / shots_remaining for smooth dial animation.
+  # Updated by the 50ms animation interval below.
+  - id: animated_pct
+    type: float
+    initial_value: '100.0f'
+    restore_value: false
+  - id: animated_shots
+    type: float
+    initial_value: '70.0f'
+    restore_value: false
 
 esp32:
   board: esp32-s3-devkitc-1
   framework:
     type: arduino
+
+# ESP32-S3R2 has 2 MB Quad PSRAM. LVGL + the IMU + WiFi+API tip the
+# board over the edge on bare SRAM (we saw a hang after a few minutes
+# in Pass 2 v1). Enabling PSRAM gives LVGL its frame buffer and frees
+# SRAM for everything else.
+psram:
+  mode: quad
+  speed: 80MHz
 
 logger:
   # Waveshare ESP32-S3-Touch-LCD-1.28-B routes USB-C through CH343P to UART0
@@ -116,7 +134,59 @@ light:
 # secondary check fades the backlight on/off on transition based on whether
 # `last_motion_ms` is within the IDLE_MS window.
 interval:
-  - interval: 200ms
+  # 50ms (20 fps) animation tick: eases the displayed values toward the
+  # sensor states and pushes them into the LVGL widgets every frame.
+  # Easing factor 0.30 → ~95% of the way to a new target in ~250ms.
+  - interval: 50ms
+    then:
+      - lambda: |-
+          float target_p = id(tank_pct).state;
+          float target_s = id(shots_remaining).state;
+          if (!std::isnan(target_p)) {
+            id(animated_pct) += (target_p - id(animated_pct)) * 0.30f;
+          }
+          if (!std::isnan(target_s)) {
+            id(animated_shots) += (target_s - id(animated_shots)) * 0.30f;
+          }
+      - lvgl.arc.update:
+          id: water_arc
+          value: !lambda 'return (int) roundf(id(animated_pct));'
+      - lvgl.label.update:
+          id: pct_label
+          text: !lambda |-
+            static char buf[8];
+            snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+            return buf;
+      - lvgl.widget.update:
+          id: water_arc
+          indicator:
+            arc_color: !lambda |-
+              float p = id(animated_pct);
+              if (p >= 50.0f) return lv_color_hex(0x4CAF50);  // green
+              if (p >= 25.0f) return lv_color_hex(0xFFC107);  // amber
+              if (p >= 15.0f) return lv_color_hex(0xFF8A1A);  // orange
+              return lv_color_hex(0xF44336);                  // red
+      - lvgl.label.update:
+          id: subtitle_label
+          text: !lambda |-
+            float p = id(animated_pct);
+            float s = id(animated_shots);
+            static char buf[24];
+            if (p < 15.0f) {
+              snprintf(buf, sizeof(buf), "REFILL");
+            } else {
+              snprintf(buf, sizeof(buf), "~%.0f shots", s);
+            }
+            return buf;
+      - lvgl.label.update:
+          id: subtitle_label
+          text_color: !lambda |-
+            float p = id(animated_pct);
+            if (p < 15.0f) return lv_color_hex(0xF44336);
+            return lv_color_hex(0x808080);
+
+  # IMU vibration -> backlight wake / 5-min idle off.
+  - interval: 250ms  # match the QMI8658 update cadence
     then:
       - lambda: |-
           // Threshold is in G (qmi8658 reports accel in G, not m/s²).
@@ -149,6 +219,8 @@ interval:
 
           if (want_on != id(backlight_is_on)) {
             id(backlight_is_on) = want_on;
+            ESP_LOGI("backlight", "state=%s vibration_score=%.4f",
+                     want_on ? "ON" : "OFF", id(vibration_score));
             auto call = id(back_light).turn_on();
             call.set_state(want_on);
             call.set_transition_length(want_on ? 200u : 1500u);
@@ -287,7 +359,9 @@ sensor:
   - platform: qmi8658
     i2c_id: bus_internal
     address: 0x6B
-    update_interval: 100ms
+    # Slower than v1's 100ms — less RAM/CPU pressure, still fast enough
+    # for vibration detection (pump runs for 25–35 s).
+    update_interval: 250ms
     acceleration_range: 4G
     acceleration_x:
       id: accel_x
@@ -304,7 +378,7 @@ sensor:
     address: 0x29
     name: "Tank Distance"
     id: tank_distance
-    update_interval: 5s
+    update_interval: 200ms
     # Tank is ~30–200mm; SHORT mode (up to 1.3m) gives best short-range immunity to ambient IR.
     distance_mode: SHORT
 
@@ -313,7 +387,7 @@ sensor:
     id: tank_pct
     unit_of_measurement: "%"
     accuracy_decimals: 0
-    update_interval: 5s
+    update_interval: 200ms
     lambda: |-
       // m5k10 VL53L1X fork reports distance in METRES (e.g. 0.283 m).
       // Our calibration substitutions are in millimetres, so convert.
@@ -332,56 +406,16 @@ sensor:
       if (dist_mm < full)  return 100.0f;
       if (dist_mm > empty) return 0.0f;
       return 100.0f * (empty - dist_mm) / (empty - full);
-    on_value:
-      # Drive the arc value.
-      - lvgl.arc.update:
-          id: water_arc
-          value: !lambda 'return (int) x;'
-      # Drive the big centre digit.
-      - lvgl.label.update:
-          id: pct_label
-          text: !lambda |-
-            static char buf[8];
-            snprintf(buf, sizeof(buf), "%.0f%%", x);
-            return buf;
-      # Drive the indicator-arc colour by band.
-      - lvgl.widget.update:
-          id: water_arc
-          indicator:
-            arc_color: !lambda |-
-              if (x >= 50.0f) return lv_color_hex(0x4CAF50);  // green
-              if (x >= 25.0f) return lv_color_hex(0xFFC107);  // amber
-              if (x >= 15.0f) return lv_color_hex(0xFF8A1A);  // orange
-              return lv_color_hex(0xF44336);                  // red
+    # All LVGL updates are driven by the animation interval below — no
+    # on_value here. The interval reads tank_pct.state directly.
 
   - platform: template
     name: "Shots Remaining"
     id: shots_remaining
     unit_of_measurement: "shots"
     accuracy_decimals: 0
-    update_interval: 5s
+    update_interval: 200ms
     lambda: |-
       float pct = id(tank_pct).state;
       if (isnan(pct)) return NAN;
       return pct * (float)$shots_per_full_tank / 100.0f;
-    on_value:
-      # Subtitle text: "REFILL" when low, otherwise "~N shots".
-      - lvgl.label.update:
-          id: subtitle_label
-          text: !lambda |-
-            float pct = id(tank_pct).state;
-            static char buf[24];
-            if (!std::isnan(pct) && pct < 15.0f) {
-              snprintf(buf, sizeof(buf), "REFILL");
-            } else if (std::isnan(x)) {
-              snprintf(buf, sizeof(buf), "");
-            } else {
-              snprintf(buf, sizeof(buf), "~%.0f shots", x);
-            }
-            return buf;
-      - lvgl.label.update:
-          id: subtitle_label
-          text_color: !lambda |-
-            float pct = id(tank_pct).state;
-            if (!std::isnan(pct) && pct < 15.0f) return lv_color_hex(0xF44336);
-            return lv_color_hex(0x808080);
