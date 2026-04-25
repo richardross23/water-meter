@@ -2,6 +2,49 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
+## Pass 4 — Acaia Lunar BLE + shot detection + display modes (2026-04-26)
+
+Built overnight (Richard left bypass permissions on). Brings the
+firmware to "ready to log shots" — pending two things on Richard's
+side: filling in the Lunar's MAC address, and setting up an MQTT
+broker (architecture wireframed in `docs/mqtt-architecture.md`).
+
+**BLE plumbing**
+- Vendored `open-lcc/esphome-acaia-component` locally (`firmware/components/acaia/`).
+- Added `esp32_ble_tracker` (active scanning) + `ble_client` for the Lunar.
+- Added `acaia` component + `sensor: acaia` exposing `Scale Weight` (kg) and `Scale Flow` (g/s).
+- `acaia_mac` substitution defaults to `00:00:00:00:00:00`; replace once known.
+
+**Shot state machine** (uint8 `shot_state`):
+- `0 IDLE` — water dial showing.
+- `1 PREINFUSION` — pump_running rising edge sets this; waits for first drop.
+- `2 EXTRACTING` — first weight reading >0.5g promotes here, records `first_drop_ms`.
+- `3 SETTLING` — pump_running falling edge sets this; 5s drip-capture window.
+- `4 DONE_DISPLAY` — transient 3s window holding final stats on screen, then back to IDLE.
+
+Pump detection uses the existing IMU `vibration_score` with hysteresis (>0.04 G to engage, <0.015 G to disengage). Reuses already-running infrastructure.
+
+**Display mode switching** (animation interval, 50ms):
+- IDLE: water % big + "~N shots" / "REFILL" subtitle (unchanged).
+- PREINFUSION: elapsed seconds in centre, "preinfusion" subtitle.
+- EXTRACTING / SETTLING: elapsed seconds in centre, current weight in g as subtitle.
+- DONE_DISPLAY: final weight in centre, "27.4s  36.0g" summary subtitle.
+- Arc still shows water level the whole time.
+- `font_huge` glyph set extended with 'g' for weight readout.
+
+**Logging (no broker yet)**
+- Each shot completion logs an `INFO`-level summary line like:
+  `[shot] DONE | pump=27.4s preinf=6.8s final=36.1g peak=1.92g/s tank=73%`
+- Full MQTT topic + payload schemas, broker compose recipe, receiver
+  script, and live-UI sketch documented in `docs/mqtt-architecture.md`
+  for follow-up implementation.
+
+**Memory after Pass 4**
+- RAM 19.1% (was 13.1% before BLE).
+- Flash 85.6% (was 56.0% before BLE — BLE stack is the bulk).
+- Headroom for shot timer + maybe one more major feature; future LVGL
+  features should lean on existing fonts rather than adding new ones.
+
 ## Phase 7+8 — mounted, calibrated, end-to-end working (2026-04-25)
 
 - Sensor blue-tacked to underside of water hatch (Synchronika).

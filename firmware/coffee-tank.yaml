@@ -15,6 +15,11 @@ substitutions:
   # consumed per shot accounting for puck retention. Closer to 56–70 shots
   # depending on dose; we'll display 70 since brim-fill is the workflow.
   shots_per_full_tank: "70"
+  # Acaia Lunar BLE MAC address — fill in once known. Until then, the
+  # ble_client will scan but never connect. To find the MAC, power on the
+  # Lunar and watch the device logs for a line like
+  #   [ble_adv] Found device 11:22:33:AA:BB:CC RSSI=-50 ... name='LUNAR'
+  acaia_mac: "00:00:00:00:00:00"
 
 esphome:
   name: $devicename
@@ -80,6 +85,51 @@ globals:
   - id: long_press_handled
     type: bool
     initial_value: 'false'
+    restore_value: false
+
+  # ---- Shot state machine ----
+  # 0 = IDLE (water dial)
+  # 1 = PREINFUSION (pump on, no flow yet)
+  # 2 = EXTRACTING (weight rising)
+  # 3 = SETTLING (pump off, capturing last drips for ~5s)
+  # 4 = DONE_DISPLAY (transient: hold final stats on screen ~3s)
+  - id: shot_state
+    type: uint8_t
+    initial_value: '0'
+    restore_value: false
+  - id: pump_running
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+  # Timestamps in millis().
+  - id: shot_start_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: first_drop_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: pump_off_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: shot_end_display_until_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Latest values captured for the current shot.
+  - id: current_weight_g
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  - id: peak_flow_g_s
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  - id: tank_pct_at_shot_start
+    type: float
+    initial_value: '100.0f'
     restore_value: false
 
 # Long-press timer. Started on every on_touch; stopped on on_release.
@@ -160,6 +210,28 @@ spi:
   mosi_pin: GPIO11
   miso_pin: GPIO12
   clk_pin: GPIO10
+
+# Bluetooth Low Energy. ESP32-S3 has BLE (no BLE Classic).
+# Active scanning so the Lunar's name is included in advertisements
+# (helps Richard identify its MAC the first time around).
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 1100ms
+    window: 300ms
+    active: true
+
+# BLE central client for the Acaia Lunar. Until acaia_mac substitution is
+# set to a real address, this scans and never connects (no harm done).
+ble_client:
+  - id: lunar_ble
+    mac_address: "${acaia_mac}"
+
+# Acaia component — bridges the BLE notifications into ESPHome sensors.
+# Vendored from open-lcc/esphome-acaia-component (last update May 2025);
+# tested against Lunar 2021 / AL008 firmware.
+acaia:
+  id: lunar
+  ble_client_id: lunar_ble
 
 # CST816 capacitive touch chip on the internal I²C bus.
 # - Reset and interrupt pins are connected to the chip per the Waveshare schematic.
@@ -259,8 +331,19 @@ interval:
       - lvgl.label.update:
           id: pct_label
           text: !lambda |-
-            static char buf[8];
-            snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+            uint8_t s = id(shot_state);
+            static char buf[16];
+            if (s == 0) {
+              // Idle: water %
+              snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+            } else if (s == 4) {
+              // Done: final weight
+              snprintf(buf, sizeof(buf), "%.0fg", id(current_weight_g));
+            } else {
+              // Live shot: elapsed seconds
+              float elapsed = (millis() - id(shot_start_ms)) / 1000.0f;
+              snprintf(buf, sizeof(buf), "%.1fs", elapsed);
+            }
             return buf;
       - lvgl.widget.update:
           id: water_arc
@@ -274,23 +357,36 @@ interval:
       - lvgl.label.update:
           id: subtitle_label
           text: !lambda |-
+            uint8_t st = id(shot_state);
             float p = id(animated_pct);
-            float s = id(animated_shots);
-            bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
-            static char buf[24];
-            if (refilling) {
-              snprintf(buf, sizeof(buf), "REFILL");
-            } else {
-              snprintf(buf, sizeof(buf), "~%.0f shots", s);
+            float shots = id(animated_shots);
+            static char buf[32];
+            if (st == 0) {
+              bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
+              if (refilling) snprintf(buf, sizeof(buf), "REFILL");
+              else           snprintf(buf, sizeof(buf), "~%.0f shots", shots);
+            } else if (st == 1) {
+              snprintf(buf, sizeof(buf), "preinfusion");
+            } else if (st == 2 || st == 3) {
+              snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
+            } else { // 4 = DONE
+              float pump_s = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
+              snprintf(buf, sizeof(buf), "%.1fs  %.1fg",
+                       pump_s, id(current_weight_g));
             }
             return buf;
       - lvgl.label.update:
           id: subtitle_label
           text_color: !lambda |-
+            uint8_t st = id(shot_state);
             float p = id(animated_pct);
-            bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
-            if (refilling) return lv_color_hex(0xF44336);
-            return lv_color_hex(0x808080);
+            if (st == 0) {
+              bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
+              if (refilling) return lv_color_hex(0xF44336);
+              return lv_color_hex(0x808080);
+            }
+            // Live shot / done: brighter for visibility while pulling.
+            return lv_color_hex(0xE8E8E8);
 
   # IMU vibration -> backlight wake / 5-min idle off.
   - interval: 250ms  # match the QMI8658 update cadence
@@ -337,6 +433,61 @@ interval:
             call.perform();
           }
 
+          // ---- Pump detection with hysteresis ----
+          // Sustained vibration_score above 0.04 = pump on; below 0.015 =
+          // off. Gap between the two thresholds prevents flicker.
+          bool was_on = id(pump_running);
+          float v = id(vibration_score);
+          bool pump_on = was_on ? (v > 0.015f) : (v > 0.04f);
+
+          if (pump_on != was_on) {
+            id(pump_running) = pump_on;
+            uint32_t now = millis();
+            if (pump_on) {
+              // Rising edge: shot starts.
+              id(shot_state) = 1;            // PREINFUSION
+              id(shot_start_ms) = now;
+              id(first_drop_ms) = 0;
+              id(peak_flow_g_s) = 0.0f;
+              id(tank_pct_at_shot_start) = id(tank_pct).has_state()
+                ? id(tank_pct).state : NAN;
+              ESP_LOGI("shot", "PUMP ON -> PREINFUSION (tank=%.0f%%)",
+                       id(tank_pct_at_shot_start));
+            } else {
+              // Falling edge: pump off, enter settling.
+              if (id(shot_state) == 1 || id(shot_state) == 2) {
+                id(shot_state) = 3;          // SETTLING
+                id(pump_off_ms) = now;
+                ESP_LOGI("shot", "PUMP OFF -> SETTLING");
+              }
+            }
+          }
+
+          // ---- Settling -> emit summary ----
+          if (id(shot_state) == 3 && (millis() - id(pump_off_ms)) > 5000) {
+            uint32_t now = millis();
+            uint32_t pump_dur = id(pump_off_ms) - id(shot_start_ms);
+            uint32_t preinf = (id(first_drop_ms) > 0)
+              ? (id(first_drop_ms) - id(shot_start_ms)) : 0;
+            float final_g = id(current_weight_g);
+            float peak = id(peak_flow_g_s);
+            float tankp = id(tank_pct_at_shot_start);
+
+            ESP_LOGI("shot",
+                     "DONE | pump=%.1fs preinf=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
+                     pump_dur / 1000.0f, preinf / 1000.0f,
+                     final_g, peak, tankp);
+
+            // Hold the final stats on screen for 3s.
+            id(shot_end_display_until_ms) = now + 3000;
+            id(shot_state) = 4;              // DONE_DISPLAY
+          }
+
+          // ---- Done-display window expires -> back to IDLE ----
+          if (id(shot_state) == 4 && millis() > id(shot_end_display_until_ms)) {
+            id(shot_state) = 0;              // IDLE
+          }
+
 # Watch-face palette. Hex literals are easiest to use inline in LVGL configs;
 # named entries here only for the few we want to reference repeatedly.
 color:
@@ -363,7 +514,7 @@ font:
   - file: "gfonts://Roboto@500"
     id: font_huge
     size: 64
-    glyphs: "0123456789%.:s "
+    glyphs: "0123456789%.:sg "
   # Subtitle (shots remaining, REFILL, weight). Full ASCII for flexibility.
   - file: "gfonts://Roboto@500"
     id: font_small
@@ -451,16 +602,16 @@ lvgl:
 
 # External components:
 # - VL53L1X distance sensor (m5k10 fork)
-# - QMI8658 6-axis IMU: vendored locally under firmware/components/qmi8658
-#   from github://dala318/esphome-qmi8658 with one patch — upstream pins
-#   `SPI @ 3.1.3` which PlatformIO can't resolve on darwin_arm64.
+# - QMI8658 6-axis IMU: vendored locally (see firmware/components/qmi8658)
+# - Acaia Lunar BLE client: vendored locally (see firmware/components/acaia)
+#   from open-lcc/esphome-acaia-component
 external_components:
   - source: github://m5k10/vl53l1x_sensor
     refresh: 1d
   - source:
       type: local
       path: components
-    components: [qmi8658]
+    components: [qmi8658, acaia]
 
 sensor:
   # 6-axis IMU on the internal I²C bus — used for vibration-based
@@ -528,3 +679,36 @@ sensor:
       float pct = id(tank_pct).state;
       if (isnan(pct)) return NAN;
       return pct * (float)$shots_per_full_tank / 100.0f;
+
+  # Acaia Lunar — weight (kg, ESPHome SI convention) and flow rate (g/s).
+  # The weight filter mirrors grams into current_weight_g and drives
+  # first-drop detection. The flow filter tracks peak flow during a shot.
+  - platform: acaia
+    acaia_id: lunar
+    weight:
+      id: scale_weight_kg
+      name: "Scale Weight"
+      filters:
+        - lambda: |-
+            float g = x * 1000.0f;
+            id(current_weight_g) = g;
+            // First-drop detection: weight crosses 0.5g while in PREINFUSION.
+            if (id(shot_state) == 1 && g > 0.5f && id(first_drop_ms) == 0) {
+              id(first_drop_ms) = millis();
+              id(shot_state) = 2;  // -> EXTRACTING
+              ESP_LOGI("shot", "first drop @ %ums after pump-on (%.2fg)",
+                       (uint32_t)(millis() - id(shot_start_ms)), g);
+            }
+            return x;
+    flow:
+      id: scale_flow
+      name: "Scale Flow"
+      filters:
+        - lambda: |-
+            // Track peak flow during a live shot.
+            if (!std::isnan(x) &&
+                (id(shot_state) == 2 || id(shot_state) == 3) &&
+                x > id(peak_flow_g_s)) {
+              id(peak_flow_g_s) = x;
+            }
+            return x;

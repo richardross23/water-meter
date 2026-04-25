@@ -2,7 +2,7 @@
 
 > **For: Claude Code with shell access on the Mac Mini**
 > **Project owner: Richard**
-> **Status: Definition of done met. Mounted, calibrated, brim-full = 100%, empty = 0%, REFILL flash <15%. Wagos used in place of solder. See CHANGELOG.md.**
+> **Status:** Original brief complete (mounted, calibrated, water-level dial). Layered on: LVGL watch face, IMU vibration-driven backlight, capacitive touch (tap / double-tap / long-press), and BLE shot-logging via Acaia Lunar with state-machine + display-mode switching. Pending: Lunar MAC address + MQTT broker (see [docs/mqtt-architecture.md](docs/mqtt-architecture.md)). See [CHANGELOG.md](CHANGELOG.md) for the full timeline.
 
 ## 1. Project context
 
