@@ -1,32 +1,43 @@
 # SH1.0 12-pin cable pinout
 
-> **Status: Phase 2 not yet complete.** This file is a stub. Richard fills it in once he has identified the wires with a multimeter.
+Connector: header **P2** on the Waveshare ESP32-S3-Touch-LCD-1.28-B (labelled `GPIO_OUT` in the schematic). Pin assignments are derived from the official Waveshare schematic at <https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28/ESP32-S3-Touch-LCD-1.28-Sch.pdf>.
 
-## What we need to identify
+## Pin map (PCB-side, fixed across batches)
 
-The Waveshare ESP32-S3-Touch-LCD-1.28-B exposes 6 GPIOs plus power and ground on its 12-pin SH1.0 header. The wire colour ↔ signal mapping is not standardised across batches — we identify it locally with continuity testing against the PCB silkscreen.
+| Pin | Signal       | This project       |
+|-----|--------------|--------------------|
+| 1   | GND          | **sensor GND**     |
+| 2   | VSYS (5V)    | unused — don't wire to VL53L1X (would damage it) |
+| 3   | RUN / RESET  | unused             |
+| 4   | BOOT / GPIO0 | unused             |
+| 5   | GND          | unused (pin 1 already covers GND) |
+| 6   | 3V3 (ADC_AVDD) | **sensor V+**    |
+| 7   | GPIO15       | **sensor SDA**     |
+| 8   | GPIO16       | **sensor SCL**     |
+| 9   | GPIO17       | spare              |
+| 10  | GPIO18       | spare              |
+| 11  | GPIO21       | spare              |
+| 12  | GPIO33       | spare              |
 
-We need:
-- **3V3** (the regulated 3.3V rail — *not* the 5V/VBUS pin)
-- **GND**
-- One free GPIO for **external I²C SDA** (any GPIO except 5/6/7/13)
-- One free GPIO for **external I²C SCL** (same constraint)
+`firmware/coffee-tank.yaml` substitutions `sda_pin: GPIO15` / `scl_pin: GPIO16` are correct.
 
-GPIO5 is touch INT, GPIO13 is touch RST — both connected to the onboard touch chip even though we're not using it. GPIO6/7 are the internal I²C bus (touch + IMU). Stay clear of all four.
+## Wire-colour mapping (cable-side, varies per batch)
 
-## Identified mapping
+The 12-wire harness shipped with the board has 12 different-coloured wires. The colour-to-pin order is unique per cable batch, so the mapping below is for *this specific cable*.
 
-| Signal | Wire colour | GPIO |
-|--------|-------------|------|
-| 3V3    | _TBD_       | —    |
-| GND    | _TBD_       | —    |
-| SDA    | _TBD_       | _TBD_ |
-| SCL    | _TBD_       | _TBD_ |
+| Pin | Signal       | Wire colour | Joins PiicoDev wire |
+|-----|--------------|-------------|---------------------|
+| 1   | GND          | _TBD_       | Black               |
+| 6   | 3V3          | _TBD_       | Red                 |
+| 7   | GPIO15 (SDA) | _TBD_       | Blue                |
+| 8   | GPIO16 (SCL) | _TBD_       | Yellow              |
 
-Once filled in, also update `firmware/coffee-tank.yaml` substitutions `sda_pin` and `scl_pin` (currently placeholder `GPIO15`/`GPIO16`).
+The other 8 wires (pins 2, 3, 4, 5, 9, 10, 11, 12) get snipped off close to the housing — they're unused for this project.
 
-## Method
+## How the colours are identified (no multimeter needed)
 
-1. Plug the SH1.0 cable into the Waveshare board.
-2. With a multimeter on continuity, touch one probe to a known PCB pad on the silkscreen (e.g. `3V3`) and touch the other probe to each cable end in turn until it beeps. Record the colour.
-3. Repeat for `GND`, then for two free GPIO pads. Choose pads whose silkscreen number is *not* 5, 6, 7, or 13.
+1. Look at the SH1.0 cable's plastic housing. There is a keyway on one side and pin numbering on the housing — pin 1 is marked with a small triangle, dot, or "1" stamp. (Or: with the keyway facing up and the wires entering the housing toward you, pin 1 is conventionally on the left.)
+2. Without removing the housing, sight down the connector and read the wire colours in order from pin 1 to pin 12.
+3. We only care about the colours on pins 1, 6, 7, 8.
+
+If the keyway / marker is ambiguous, photographing the connector from straight above with a phone camera and zooming in is enough.
