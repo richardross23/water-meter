@@ -21,23 +21,39 @@ Connector: header **P2** on the Waveshare ESP32-S3-Touch-LCD-1.28-B (labelled `G
 
 `firmware/coffee-tank.yaml` substitutions `sda_pin: GPIO15` / `scl_pin: GPIO16` are correct.
 
-## Wire-colour mapping (cable-side, varies per batch)
+## Wire-colour mapping (this specific cable)
 
-The 12-wire harness shipped with the board has 12 different-coloured wires. The colour-to-pin order is unique per cable batch, so the mapping below is for *this specific cable*.
+Reading left to right (pin 1 → pin 12) on the cable shipped with this board:
 
-| Pin | Signal       | Wire colour | Joins PiicoDev wire |
-|-----|--------------|-------------|---------------------|
-| 1   | GND          | _TBD_       | Black               |
-| 6   | 3V3          | _TBD_       | Red                 |
-| 7   | GPIO15 (SDA) | _TBD_       | Blue                |
-| 8   | GPIO16 (SCL) | _TBD_       | Yellow              |
+| Pin | Signal         | Wire colour    |
+|-----|----------------|----------------|
+| 1   | **GND**        | **black** (1st) |
+| 2   | VSYS (5V)      | red (1st)      |
+| 3   | RUN / RESET    | green          |
+| 4   | BOOT / GPIO0   | yellow         |
+| 5   | GND            | black (2nd)    |
+| 6   | **3V3**        | **red** (2nd)  |
+| 7   | **GPIO15 (SDA)** | **brown**    |
+| 8   | **GPIO16 (SCL)** | **orange**   |
+| 9   | GPIO17         | green (2nd)    |
+| 10  | GPIO18         | purple         |
+| 11  | GPIO21         | blue           |
+| 12  | GPIO33         | grey           |
 
-The other 8 wires (pins 2, 3, 4, 5, 9, 10, 11, 12) get snipped off close to the housing — they're unused for this project.
+Sanity check: the schematic has GND on pins 1 and 5, and the cable has black on positions 1 and 5; the schematic has power on pins 2 and 6, and the cable has red on positions 2 and 6. Pattern matches → pin 1 is definitely on the left.
 
-## How the colours are identified (no multimeter needed)
+## Splice plan (Phase 4 + Phase 6)
 
-1. Look at the SH1.0 cable's plastic housing. There is a keyway on one side and pin numbering on the housing — pin 1 is marked with a small triangle, dot, or "1" stamp. (Or: with the keyway facing up and the wires entering the housing toward you, pin 1 is conventionally on the left.)
-2. Without removing the housing, sight down the connector and read the wire colours in order from pin 1 to pin 12.
-3. We only care about the colours on pins 1, 6, 7, 8.
+**Keep four wires** (the bold rows above):
 
-If the keyway / marker is ambiguous, photographing the connector from straight above with a phone camera and zooming in is enough.
+| Cable (Waveshare) | PiicoDev (sensor side) | Function |
+|-------------------|------------------------|----------|
+| black (pin 1)     | black                  | GND      |
+| red **2nd** (pin 6) | red                  | 3V3      |
+| brown (pin 7)     | blue                   | SDA      |
+| orange (pin 8)    | yellow                 | SCL      |
+
+**Snip these 8 close to the connector housing** (unused):
+red **1st** (pin 2 — 5V VSYS), green (3), yellow (4), black 2nd (5), green 2nd (9), purple (10), blue (11), grey (12).
+
+> ⚠️ **The two reds are not interchangeable.** Pin 2 (1st red) is 5V VSYS — wiring it to the VL53L1X destroys the sensor (3.5V max). Pin 6 (2nd red) is 3V3 and is the one we want. The two reds are separated by black + red sequence, so the 3V3 red is sandwiched between **black (pos 5)** and **brown (pos 7)** — use that as your visual landmark.
