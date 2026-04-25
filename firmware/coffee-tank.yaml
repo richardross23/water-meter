@@ -9,6 +9,9 @@ substitutions:
   # PHASE 8: fill in after measurement (mm from sensor face to water surface)
   tank_empty_mm: "200"
   tank_full_mm: "30"
+  # Synchronika tank ~2.5L total, usable range ~2.0L → ~40 doubles at 50ml.
+  # Adjust if measurements suggest otherwise.
+  shots_per_full_tank: "40"
 
 esphome:
   name: $devicename
@@ -52,7 +55,7 @@ spi:
 
 output:
   - platform: ledc
-    pin: GPIO2
+    pin: GPIO2  # backlight (hardwired on Waveshare PCB). Not a strapping pin on ESP32-S3, despite the brief's gotcha #2.
     id: backlight_pwm
 
 light:
@@ -61,6 +64,30 @@ light:
     name: "Display Backlight"
     id: back_light
     restore_mode: ALWAYS_ON
+
+# Custom palette for percentage colour states + REFILL flash.
+# These are AT MOST 24-bit values; ili9xxx maps them to the panel's 16-bit RGB565 internally.
+color:
+  - id: col_white
+    red: 100%
+    green: 100%
+    blue: 100%
+  - id: col_red
+    red: 100%
+    green: 5%
+    blue: 5%
+  - id: col_amber
+    red: 100%
+    green: 65%
+    blue: 0%
+  - id: col_green
+    red: 10%
+    green: 80%
+    blue: 10%
+  - id: col_grey
+    red: 50%
+    green: 50%
+    blue: 50%
 
 display:
   - platform: ili9xxx
@@ -74,14 +101,48 @@ display:
       width: 240
     rotation: 0
     color_order: BGR
-    update_interval: 1s
+    # 500ms so the REFILL flash is visible at ~1Hz.
+    update_interval: 500ms
     lambda: |-
       auto pct = id(tank_pct).state;
-      it.printf(120, 90, id(font_label), TextAlign::CENTER, "Water");
-      if (isnan(pct)) {
-        it.printf(120, 130, id(font_big), TextAlign::CENTER, "--%%");
+      auto shots = id(shots_remaining).state;
+
+      // ---- REFILL warning: full-screen red flash when below 15% ----
+      if (!isnan(pct) && pct < 15.0f) {
+        bool flash_on = (millis() / 500) % 2 == 0;
+        if (flash_on) {
+          it.fill(id(col_red));
+          it.printf(120,  85, id(font_big),   id(col_white), TextAlign::CENTER, "REFILL");
+          it.printf(120, 150, id(font_label), id(col_white), TextAlign::CENTER, "%.0f%%", pct);
+        } else {
+          // black background frame — text in red on black for the off-half of the flash
+          it.printf(120,  85, id(font_big),   id(col_red), TextAlign::CENTER, "REFILL");
+          it.printf(120, 150, id(font_label), id(col_red), TextAlign::CENTER, "%.0f%%", pct);
+        }
+        return;
+      }
+
+      // ---- Normal display ----
+      auto pct_color = id(col_white);
+      if (!isnan(pct)) {
+        if      (pct < 20.0f) pct_color = id(col_red);
+        else if (pct < 50.0f) pct_color = id(col_amber);
+        else                  pct_color = id(col_green);
       } else {
-        it.printf(120, 130, id(font_big), TextAlign::CENTER, "%.0f%%", pct);
+        pct_color = id(col_grey);
+      }
+
+      it.printf(120,  70, id(font_label), id(col_white), TextAlign::CENTER, "Water");
+
+      if (isnan(pct)) {
+        it.printf(120, 130, id(font_big), pct_color, TextAlign::CENTER, "--%%");
+      } else {
+        it.printf(120, 130, id(font_big), pct_color, TextAlign::CENTER, "%.0f%%", pct);
+      }
+
+      if (!isnan(shots)) {
+        it.printf(120, 185, id(font_small), id(col_white), TextAlign::CENTER,
+                  "~%.0f shots", shots);
       }
 
 font:
@@ -91,6 +152,9 @@ font:
   - file: "gfonts://Roboto"
     id: font_label
     size: 22
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 18
 
 # VL53L1X is not in mainline ESPHome (only VL53L0X is, as of 2025.5.2).
 # Using the m5k10/soldierkam fork — actively maintained.
@@ -113,6 +177,7 @@ sensor:
     name: "Tank Percent Full"
     id: tank_pct
     unit_of_measurement: "%"
+    accuracy_decimals: 0
     update_interval: 5s
     lambda: |-
       float empty = $tank_empty_mm;
@@ -123,3 +188,14 @@ sensor:
       if (pct < 0) pct = 0;
       if (pct > 100) pct = 100;
       return pct;
+
+  - platform: template
+    name: "Shots Remaining"
+    id: shots_remaining
+    unit_of_measurement: "shots"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      float pct = id(tank_pct).state;
+      if (isnan(pct)) return NAN;
+      return pct * (float)$shots_per_full_tank / 100.0f;
