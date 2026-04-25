@@ -2,6 +2,27 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
+## Phase 4 — bench test passed (2026-04-25)
+
+Wiring: 4×Wago 221s, no soldering. Pairs (Waveshare → PiicoDev): black→black, 2nd-red→red, brown→blue, orange→yellow.
+
+First flash hiccup: the board enumerated as `/dev/cu.usbmodem5B5E1334771` and `esptool` flashed cleanly, but `esphome logs` over USB stayed silent. Root cause: ESPHome 2025.5.2's default for `esp32_s3_arduino` is `hardware_uart: USB_CDC` (the ESP32-S3's *native* USB peripheral on GPIO19/20). The Waveshare board doesn't route GPIO19/20 anywhere — it routes USB-C through CH343P → UART0 (GPIO43/44). Logs were being written into a peripheral that goes nowhere.
+
+Fix: explicitly set `logger.hardware_uart: UART0`. After re-flash, OTA logs work fine via mDNS (`coffee-tank.local`). Even with the fix, USB serial logs still don't come through reliably on this Mac — likely DTR-on-open resets the board on connect. Use OTA logs instead (`esphome logs firmware/coffee-tank.yaml --device coffee-tank.local`).
+
+Bench wiring caused initial boot failure (no USB-C power-up) — traced to a snipped wire stub touching another. Fixed by tucking the snipped ends.
+
+Sensor verification:
+- WiFi join: ✓
+- I²C scan finds device at 0x29: ✓
+- VL53L1X driver init: ✓
+- First valid distance read: 283 mm (Tank Distance), then 155 mm — sensor responds to a hand at varying distances
+- Reads return status 0x04 ("phase out") when no target is in range — normal
+
+Unit-bug fix in template sensor: the `m5k10/vl53l1x_sensor` fork reports distance in **metres** (e.g. `0.283 m`), not millimetres as the brief assumed. The percent formula was treating the metre value as if it were millimetres, so any reading registered as 100% full. Lambda now converts m→mm explicitly.
+
+`tank_empty_mm` bumped from 200 to 250 based on Richard's tape-measure check of his Synchronika tank depth.
+
 ## Phase 9 — polish (compile-only, not yet flashed)
 
 Done as a single commit since they're all small additions to the same lambda + sensor block, and untested polish stacks unverifiably until first flash.

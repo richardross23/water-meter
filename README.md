@@ -2,7 +2,7 @@
 
 > **For: Claude Code with shell access on the Mac Mini**
 > **Project owner: Richard**
-> **Status: Phases 1, 3, and 9-polish complete in software (see CHANGELOG.md). Awaiting Phase 2 wire identification + Phase 4–7 hardware work from Richard before first flash.**
+> **Status: Phases 1–4 + 9-polish complete (bench test passes — sensor reads valid distances over WiFi/OTA). Awaiting Phase 6 (permanent solder if Wagos are deemed temporary) and Phase 7 (mount in tank lid) + Phase 8 (final calibration). See CHANGELOG.md.**
 
 ## 1. Project context
 
