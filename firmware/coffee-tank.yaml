@@ -1,0 +1,121 @@
+substitutions:
+  devicename: coffee-tank
+  friendname: Coffee Tank
+  # PHASE 2: substitute the GPIOs Richard identifies on the SH1.0 cable
+  sda_pin: GPIOXX  # CHANGE
+  scl_pin: GPIOYY  # CHANGE
+  # PHASE 8: fill in after measurement (mm from sensor face to water surface)
+  tank_empty_mm: "200"
+  tank_full_mm: "30"
+
+esphome:
+  name: $devicename
+  friendly_name: $friendname
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+logger:
+api:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Coffee-Tank-Fallback"
+
+captive_portal:
+
+# Two I²C buses: internal (touch + IMU, unused) and external (sensor)
+i2c:
+  - id: bus_internal
+    sda: GPIO6
+    scl: GPIO7
+    scan: false
+
+  - id: bus_external
+    sda: $sda_pin
+    scl: $scl_pin
+    scan: true
+    frequency: 100kHz
+
+spi:
+  mosi_pin: GPIO11
+  miso_pin: GPIO12
+  clk_pin: GPIO10
+
+output:
+  - platform: ledc
+    pin: GPIO2
+    id: backlight_pwm
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Display Backlight"
+    id: back_light
+    restore_mode: ALWAYS_ON
+
+display:
+  - platform: ili9xxx
+    model: GC9A01A
+    dc_pin: GPIO8
+    reset_pin: GPIO14
+    cs_pin: GPIO9
+    invert_colors: true
+    dimensions:
+      height: 240
+      width: 240
+    rotation: 0
+    color_order: BGR
+    update_interval: 1s
+    lambda: |-
+      auto pct = id(tank_pct).state;
+      it.printf(120, 90, id(font_label), TextAlign::CENTER, "Water");
+      if (isnan(pct)) {
+        it.printf(120, 130, id(font_big), TextAlign::CENTER, "--%%");
+      } else {
+        it.printf(120, 130, id(font_big), TextAlign::CENTER, "%.0f%%", pct);
+      }
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_big
+    size: 48
+  - file: "gfonts://Roboto"
+    id: font_label
+    size: 22
+
+# VL53L1X is not in mainline ESPHome — use external component
+# If kahrendt's fork doesn't compile, search GitHub for active forks
+external_components:
+  - source: github://kahrendt/esphome@vl53l1x
+    components: [vl53l1x]
+
+sensor:
+  - platform: vl53l1x
+    i2c_id: bus_external
+    address: 0x29
+    name: "Tank Distance"
+    id: tank_distance
+    update_interval: 5s
+    long_range: false
+
+  - platform: template
+    name: "Tank Percent Full"
+    id: tank_pct
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: |-
+      float empty = $tank_empty_mm;
+      float full = $tank_full_mm;
+      float dist = id(tank_distance).state;
+      if (isnan(dist)) return NAN;
+      float pct = 100.0f * (empty - dist) / (empty - full);
+      if (pct < 0) pct = 0;
+      if (pct > 100) pct = 100;
+      return pct;

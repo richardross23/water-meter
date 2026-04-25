@@ -1,0 +1,25 @@
+# Secrets — never commit
+firmware/secrets.yaml
+
+# ESPHome build artefacts
+.esphome/
+firmware/.esphome/
+*.bin
+*.elf
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# macOS
+.DS_Store
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+
+# Claude Code session state
+.claude/
