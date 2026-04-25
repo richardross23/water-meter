@@ -26,8 +26,33 @@ clamped to 0–100.
 
 | Condition | Distance (mm) | Date | Notes |
 |-----------|---------------|------|-------|
-| Tank empty (refill threshold) | _TBD_ | _TBD_ | |
-| Tank full (normal max)        | _TBD_ | _TBD_ | |
+| Tank empty (bottom) | 241 | 2026-04-25 | Stable across 5+ samples (247, 243, 241, 241, 241). Sensor blue-tacked to underside of water hatch. |
+| Tank full (brim)    | 0–4 (dead zone) | 2026-04-25 | VL53L1X minimum range is ~30mm; sensor sits in the dead zone when tank is brim-full. |
+
+## Dead-zone handling
+
+Richard fills brim-full deliberately, and prefers a stable 100% reading there over precise full-range measurement. The lambda treats any of the following as 100%:
+
+- Distance reading is NaN (sensor couldn't get a phase lock — most often a dead-zone artefact when mounted)
+- Distance reading is below `tank_full_mm` (i.e. closer than the configured "full" threshold)
+
+The lambda also clamps anything past `tank_empty_mm` to 0%. Between the two, percent is linear:
+
+```
+pct = 100 * (empty_mm - dist_mm) / (empty_mm - full_mm)
+```
+
+Practical behaviour:
+
+| Water level | Sensor distance | Reported % |
+|-------------|-----------------|------------|
+| Brim-full (sensor dead zone) | 0–30 mm or NaN | **100%** |
+| 30 mm drained | ~30 mm | 100% (boundary) |
+| ~half | ~135 mm | ~50% |
+| at bottom | 241 mm | **0%** |
+| past bottom (impossible) | >241 mm | 0% (clamped) |
+
+Below 15% the display will flash red with a `REFILL` warning at 1 Hz. Below 20% the percentage colour goes red; 20–50% amber; above 50% green.
 
 ## Method
 

@@ -2,6 +2,15 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
+## Phase 7+8 — mounted, calibrated, end-to-end working (2026-04-25)
+
+- Sensor blue-tacked to underside of water hatch (Synchronika).
+- Empty calibration: bottom-of-tank reads 241 mm reliably. Set `tank_empty_mm: 241`.
+- Full calibration ran into VL53L1X dead zone: brim-full water surface is <10 mm from sensor face, well inside the ~30 mm minimum range. Readings come back as 0/1/4 mm or NaN.
+- Richard's preference: brim-full is his daily fill workflow, and he only cares about the empty alarm — so accept the dead-zone limitation and treat NaN / sub-`tank_full_mm` reads as 100%. Updated `tank_pct` lambda accordingly.
+- Practical behaviour: 100% pegged for the first ~30 mm of drainage, linear from there to 0% at 241 mm. REFILL flash <15%.
+- Wago 221s left in place — they're rated for permanent home wiring and the brief's Phase 6 solder step is now optional.
+
 ## Phase 4 — bench test passed (2026-04-25)
 
 Wiring: 4×Wago 221s, no soldering. Pairs (Waveshare → PiicoDev): black→black, 2nd-red→red, brown→blue, orange→yellow.

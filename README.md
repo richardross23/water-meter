@@ -2,7 +2,7 @@
 
 > **For: Claude Code with shell access on the Mac Mini**
 > **Project owner: Richard**
-> **Status: Phases 1–4 + 9-polish complete (bench test passes — sensor reads valid distances over WiFi/OTA). Awaiting Phase 6 (permanent solder if Wagos are deemed temporary) and Phase 7 (mount in tank lid) + Phase 8 (final calibration). See CHANGELOG.md.**
+> **Status: Definition of done met. Mounted, calibrated, brim-full = 100%, empty = 0%, REFILL flash <15%. Wagos used in place of solder. See CHANGELOG.md.**
 
 ## 1. Project context
 
