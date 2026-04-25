@@ -43,9 +43,13 @@ globals:
     restore_value: false
   - id: prev_accel_mag
     type: float
-    initial_value: '9.81f'   # 1g, sensor at rest with Z up
+    initial_value: '1.0f'    # 1G, sensor at rest with Z up (qmi8658 reports in G)
     restore_value: false
   - id: vibration_score
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  - id: vibration_peak_in_burst
     type: float
     initial_value: '0.0f'
     restore_value: false
@@ -190,6 +194,12 @@ api:
 ota:
   - platform: esphome
 
+# Built-in web UI on http://coffee-tank.local/ — live sensor states,
+# tunable controls, instant reads.
+web_server:
+  port: 80
+  version: 3
+
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
@@ -197,6 +207,30 @@ wifi:
     ssid: "Coffee-Tank-Fallback"
 
 captive_portal:
+
+# Live-tunable pump-detection thresholds. Adjust from the web UI at
+# http://coffee-tank.local/ without re-flashing.
+number:
+  - platform: template
+    name: "Pump Engage Threshold"
+    id: pump_engage_threshold
+    min_value: 0.001
+    max_value: 0.050
+    step: 0.001
+    initial_value: 0.005
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    name: "Pump Disengage Threshold"
+    id: pump_disengage_threshold
+    min_value: 0.001
+    max_value: 0.050
+    step: 0.001
+    initial_value: 0.003
+    optimistic: true
+    restore_value: true
+    mode: box
 
 # Two I²C buses: internal (touch + IMU, unused) and external (sensor)
 i2c:
@@ -423,11 +457,27 @@ interval:
 
           float mag = sqrtf(ax*ax + ay*ay + az*az);
           float delta = fabsf(mag - id(prev_accel_mag));
+
+          // First-sample skip: prev_accel_mag is initialised to 1.0G
+          // but the actual resting orientation may not be exactly Z-up,
+          // so the very first delta can be inflated. Burn one sample.
+          static bool first_sample = true;
+          if (first_sample) {
+            first_sample = false;
+            id(prev_accel_mag) = mag;
+            return;
+          }
           id(prev_accel_mag) = mag;
 
           // EMA on the |delta| signal — sustained vibration accumulates,
           // single bumps decay back below threshold within ~1 s.
           id(vibration_score) = id(vibration_score) * 0.8f + delta * 0.2f;
+
+          // Track running peak for diagnostic; logged only on
+          // pump-state transitions, not every cycle.
+          if (id(vibration_score) > id(vibration_peak_in_burst)) {
+            id(vibration_peak_in_burst) = id(vibration_score);
+          }
 
           if (id(vibration_score) > THRESHOLD) {
             id(last_motion_ms) = millis();
@@ -450,11 +500,13 @@ interval:
           }
 
           // ---- Pump detection with hysteresis ----
-          // Sustained vibration_score above 0.04 = pump on; below 0.015 =
-          // off. Gap between the two thresholds prevents flicker.
+          // Thresholds are LIVE-TUNABLE from the web UI / API; no need
+          // to re-flash. Defaults: engage 0.005, disengage 0.003.
           bool was_on = id(pump_running);
           float v = id(vibration_score);
-          bool pump_on = was_on ? (v > 0.015f) : (v > 0.04f);
+          float engage = id(pump_engage_threshold).state;
+          float disengage = id(pump_disengage_threshold).state;
+          bool pump_on = was_on ? (v > disengage) : (v > engage);
 
           if (pump_on != was_on) {
             id(pump_running) = pump_on;
@@ -467,14 +519,16 @@ interval:
               id(peak_flow_g_s) = 0.0f;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
-              ESP_LOGI("shot", "PUMP ON -> PREINFUSION (tank=%.0f%%)",
-                       id(tank_pct_at_shot_start));
+              id(vibration_peak_in_burst) = id(vibration_score);  // reset peak
+              ESP_LOGI("shot", "PUMP ON -> PREINFUSION (tank=%.0f%% engage_score=%.4f)",
+                       id(tank_pct_at_shot_start), id(vibration_score));
             } else {
               // Falling edge: pump off, enter settling.
               if (id(shot_state) == 1 || id(shot_state) == 2) {
                 id(shot_state) = 3;          // SETTLING
                 id(pump_off_ms) = now;
-                ESP_LOGI("shot", "PUMP OFF -> SETTLING");
+                ESP_LOGI("shot", "PUMP OFF -> SETTLING (peak_score=%.4f)",
+                         id(vibration_peak_in_burst));
               }
             }
           }
@@ -657,6 +711,35 @@ sensor:
     update_interval: 200ms
     # Tank is ~30–200mm; SHORT mode (up to 1.3m) gives best short-range immunity to ambient IR.
     distance_mode: SHORT
+
+  - platform: template
+    name: "Vibration Score"
+    id: vib_score_sensor
+    accuracy_decimals: 4
+    update_interval: 500ms
+    lambda: 'return id(vibration_score);'
+
+  # Display-friendly mirrors of the raw sensors. Underlying sensors keep
+  # SI units (m, kg) because downstream lambdas depend on them.
+  - platform: template
+    name: "Tank Distance (mm)"
+    unit_of_measurement: "mm"
+    accuracy_decimals: 0
+    update_interval: 500ms
+    lambda: |-
+      float d = id(tank_distance).state;
+      if (std::isnan(d)) return NAN;
+      return d * 1000.0f;
+
+  - platform: template
+    name: "Scale Weight (g)"
+    unit_of_measurement: "g"
+    accuracy_decimals: 1
+    update_interval: 200ms
+    lambda: |-
+      float w = id(scale_weight_kg).state;
+      if (std::isnan(w)) return NAN;
+      return w * 1000.0f;
 
   - platform: template
     name: "Tank Percent Full"
