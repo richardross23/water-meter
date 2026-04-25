@@ -58,6 +58,54 @@ globals:
     type: float
     initial_value: '70.0f'
     restore_value: false
+  # Touch state.
+  - id: touch_start_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: last_tap_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: user_brightness_dim
+    type: bool
+    initial_value: 'false'
+    restore_value: true       # remember dim choice across reboots
+  - id: refill_snoozed_until
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Set when the long-press timer fires; cleared on next release. Tells
+  # the on_release handler to skip tap/double-tap logic.
+  - id: long_press_handled
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+
+# Long-press timer. Started on every on_touch; stopped on on_release.
+# If it survives 1500ms (i.e. user still holding) it fires the long-press
+# action and sets long_press_handled.
+script:
+  - id: long_press_timer
+    mode: restart
+    then:
+      - delay: 1500ms
+      - lambda: |-
+          uint32_t now = millis();
+          float p = id(animated_pct);
+          bool low = p < 15.0f;
+          bool snoozed = now < id(refill_snoozed_until);
+
+          if (low && !snoozed) {
+            id(refill_snoozed_until) = now + 30UL*60*1000;
+            ESP_LOGI("touch", "long-press fired -> REFILL snoozed 30 min");
+          } else if (snoozed) {
+            id(refill_snoozed_until) = 0;
+            ESP_LOGI("touch", "long-press fired -> snooze cancelled");
+          } else {
+            ESP_LOGI("touch", "long-press fired -> no alert to snooze");
+          }
+          id(long_press_handled) = true;
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -112,6 +160,63 @@ spi:
   mosi_pin: GPIO11
   miso_pin: GPIO12
   clk_pin: GPIO10
+
+# CST816 capacitive touch chip on the internal I²C bus.
+# - Reset and interrupt pins are connected to the chip per the Waveshare schematic.
+# - We compute tap / double-tap / long-press from touch durations in the
+#   on_touch / on_release handlers; the chip itself reports raw events only.
+touchscreen:
+  - platform: cst816
+    id: touch
+    i2c_id: bus_internal
+    address: 0x15
+    interrupt_pin: GPIO5
+    reset_pin: GPIO13
+    on_touch:
+      then:
+        # Instant tap-to-wake (the IMU loop reads last_motion_ms).
+        - lambda: |-
+            id(last_motion_ms) = millis();
+            id(touch_start_ms) = millis();
+        # Arm the long-press timer; on_release will cancel it if the
+        # user lifts before 1.5s.
+        - script.execute: long_press_timer
+    on_release:
+      then:
+        - script.stop: long_press_timer
+        - lambda: |-
+            // If the long-press timer already fired, skip the tap/double-tap
+            // path so we don't double-handle the same gesture.
+            if (id(long_press_handled)) {
+              id(long_press_handled) = false;
+              return;
+            }
+
+            uint32_t now = millis();
+            uint32_t duration = now - id(touch_start_ms);
+            if (duration >= 500) {
+              // 500ms <= duration < 1500ms: ambiguous (slow tap or
+              // aborted long-press). Ignore.
+              return;
+            }
+
+            // Quick tap. Check for double-tap (previous tap within 400ms).
+            uint32_t since_last = now - id(last_tap_ms);
+            id(last_tap_ms) = now;
+
+            if (since_last < 400) {
+              id(user_brightness_dim) = !id(user_brightness_dim);
+              ESP_LOGI("touch", "double-tap -> brightness=%s",
+                       id(user_brightness_dim) ? "DIM" : "FULL");
+              if (id(backlight_is_on)) {
+                auto call = id(back_light).turn_on();
+                call.set_brightness(id(user_brightness_dim) ? 0.3f : 1.0f);
+                call.set_transition_length(200);
+                call.perform();
+              }
+            } else {
+              ESP_LOGD("touch", "tap");
+            }
 
 output:
   - platform: ledc
@@ -171,8 +276,9 @@ interval:
           text: !lambda |-
             float p = id(animated_pct);
             float s = id(animated_shots);
+            bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
             static char buf[24];
-            if (p < 15.0f) {
+            if (refilling) {
               snprintf(buf, sizeof(buf), "REFILL");
             } else {
               snprintf(buf, sizeof(buf), "~%.0f shots", s);
@@ -182,7 +288,8 @@ interval:
           id: subtitle_label
           text_color: !lambda |-
             float p = id(animated_pct);
-            if (p < 15.0f) return lv_color_hex(0xF44336);
+            bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
+            if (refilling) return lv_color_hex(0xF44336);
             return lv_color_hex(0x808080);
 
   # IMU vibration -> backlight wake / 5-min idle off.
@@ -224,7 +331,9 @@ interval:
             auto call = id(back_light).turn_on();
             call.set_state(want_on);
             call.set_transition_length(want_on ? 200u : 1500u);
-            if (want_on) call.set_brightness(1.0f);
+            if (want_on) {
+              call.set_brightness(id(user_brightness_dim) ? 0.3f : 1.0f);
+            }
             call.perform();
           }
 
