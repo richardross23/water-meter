@@ -16,8 +16,12 @@
 #include <cmath>
 #include "AcaiaMessage.h"
 
-#define SCALE_SERVICE_UUID "00001820-0000-1000-8000-00805f9b34fb"
-#define SCALE_CHARACTERISTIC_UUID "00002a80-0000-1000-8000-00805f9b34fb"
+// Acaia Lunar 2021 / Pyxis-style: separate write + notify characteristics
+// over a Microchip Transparent UART service. Older single-characteristic
+// Lunars used 00001820 / 00002a80 — see git history if needed for that.
+#define SCALE_SERVICE_UUID         "49535343-fe7d-4ae5-8fa9-9fafd205e455"
+#define SCALE_NOTIFY_CHAR_UUID     "49535343-1e4d-4bd9-ba61-23c647249616"
+#define SCALE_WRITE_CHAR_UUID      "49535343-8841-43f4-a8d4-ecbe34729bb3"
 
 #define MAGIC1 0xef
 #define MAGIC2 0xdd
@@ -59,20 +63,28 @@ namespace esphome {
                         break;
                     }
                     case ESP_GATTC_SEARCH_CMPL_EVT: {
-                        ESP_LOGD(TAG, "Registering for notifications");
+                        ESP_LOGD(TAG, "Looking up Lunar 2021 characteristics");
 
-                        auto *chr = this->parent_->get_characteristic(
+                        auto *notify_chr = this->parent_->get_characteristic(
                                 esphome::esp32_ble::ESPBTUUID::from_raw(SCALE_SERVICE_UUID),
-                                esphome::esp32_ble::ESPBTUUID::from_raw(SCALE_CHARACTERISTIC_UUID)
+                                esphome::esp32_ble::ESPBTUUID::from_raw(SCALE_NOTIFY_CHAR_UUID)
                         );
-                        if (chr == nullptr) {
-                            ESP_LOGW(TAG, "No control service found at device, not an Anova..?");
+                        auto *write_chr = this->parent_->get_characteristic(
+                                esphome::esp32_ble::ESPBTUUID::from_raw(SCALE_SERVICE_UUID),
+                                esphome::esp32_ble::ESPBTUUID::from_raw(SCALE_WRITE_CHAR_UUID)
+                        );
+                        if (notify_chr == nullptr || write_chr == nullptr) {
+                            ESP_LOGW(TAG, "Acaia service/characteristics not found (notify=%p write=%p) — wrong scale model?",
+                                     notify_chr, write_chr);
                             break;
                         }
-                        this->char_handle_ = chr->handle;
+                        this->notify_handle_ = notify_chr->handle;
+                        this->write_handle_  = write_chr->handle;
+                        ESP_LOGI(TAG, "Found scale chars: notify_handle=0x%04x write_handle=0x%04x",
+                                 this->notify_handle_, this->write_handle_);
 
                         auto status = esp_ble_gattc_register_for_notify(this->parent_->get_gattc_if(), this->parent_->get_remote_bda(),
-                                                                        chr->handle);
+                                                                        this->notify_handle_);
                         if (status) {
                             ESP_LOGW(TAG, "esp_ble_gattc_register_for_notify failed, status=%d", status);
                         }
@@ -82,7 +94,7 @@ namespace esphome {
                         ESP_LOGD(TAG, "Registered for notifications, getting client characteristic");
 
                         auto *chr = this->parent_->get_config_descriptor(
-                                this->char_handle_
+                                this->notify_handle_
                         );
                         if (chr == nullptr) {
                             ESP_LOGW(TAG, "No client config descriptor found");
@@ -105,7 +117,7 @@ namespace esphome {
                         break;
                     }
                     case ESP_GATTC_NOTIFY_EVT: {
-                        if (param->notify.handle != this->char_handle_)
+                        if (param->notify.handle != this->notify_handle_)
                             break;
 
                         if (packetBufferHead + param->notify.value_len >= PACKET_BUFFER_SIZE) {
@@ -414,7 +426,7 @@ namespace esphome {
             void write_to_scale_characteristic(uint8_t* buf, size_t len)
             {
                 auto status =
-                    esp_ble_gattc_write_char(this->parent_->get_gattc_if(), this->parent_->get_conn_id(), this->char_handle_,
+                    esp_ble_gattc_write_char(this->parent_->get_gattc_if(), this->parent_->get_conn_id(), this->write_handle_,
                                          len, buf, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
                 if (status) {
                     ESP_LOGW(TAG, "[%s] esp_ble_gattc_write_char failed, status=%d", this->parent_->address_str().c_str(),
@@ -426,7 +438,8 @@ namespace esphome {
 
             uint16_t conn_id_;
 
-            uint16_t char_handle_;
+            uint16_t notify_handle_ = 0;
+            uint16_t write_handle_  = 0;
             uint64_t last_heartbeat;
 
             uint8_t packetBuffer[PACKET_BUFFER_SIZE];

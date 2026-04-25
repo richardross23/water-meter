@@ -19,7 +19,7 @@ substitutions:
   # ble_client will scan but never connect. To find the MAC, power on the
   # Lunar and watch the device logs for a line like
   #   [ble_adv] Found device 11:22:33:AA:BB:CC RSSI=-50 ... name='LUNAR'
-  acaia_mac: "00:00:00:00:00:00"
+  acaia_mac: "60:8A:10:38:5A:77"   # Richard's Lunar (LUNAR-385A77)
 
 esphome:
   name: $devicename
@@ -178,9 +178,8 @@ logger:
   hardware_uart: UART0
   baud_rate: 115200
   logs:
-    # The QMI8658 component dumps accel + temp on every poll at DEBUG.
     qmi8658: INFO
-    sensor: INFO     # silence per-sample 'accel_x: Sending state ...'
+    sensor: INFO
 api:
 ota:
   - platform: esphome
@@ -692,6 +691,13 @@ sensor:
         - lambda: |-
             float g = x * 1000.0f;
             id(current_weight_g) = g;
+            // Visibility: log when weight changes by >0.5g so we can see
+            // the scale is alive without flooding the log.
+            static float last_logged = -999.0f;
+            if (fabsf(g - last_logged) > 0.5f) {
+              last_logged = g;
+              ESP_LOGI("scale", "weight=%.1fg", g);
+            }
             // First-drop detection: weight crosses 0.5g while in PREINFUSION.
             if (id(shot_state) == 1 && g > 0.5f && id(first_drop_ms) == 0) {
               id(first_drop_ms) = millis();
