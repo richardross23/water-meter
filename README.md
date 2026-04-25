@@ -2,7 +2,7 @@
 
 > **For: Claude Code with shell access on the Mac Mini**
 > **Project owner: Richard**
-> **Status: Hardware in hand, ready to begin Phase 1**
+> **Status: Phases 1, 3, and 9-polish complete in software (see CHANGELOG.md). Awaiting Phase 2 wire identification + Phase 4–7 hardware work from Richard before first flash.**
 
 ## 1. Project context
 

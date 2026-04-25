@@ -2,6 +2,23 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
+## Phase 9 — polish (compile-only, not yet flashed)
+
+Done as a single commit since they're all small additions to the same lambda + sensor block, and untested polish stacks unverifiably until first flash.
+
+- **Colour states**: percentage rendered in green ≥50%, amber 20–50%, red <20%, white-grey when sensor is offline (NaN).
+- **REFILL warning**: when below 15%, the entire screen flashes red ↔ black at 1Hz with "REFILL" + percentage in the centre. Display update bumped from 1s to 500ms so the flash is visible.
+- **Shots remaining**: template sensor reporting estimated double shots (default: 40 shots at 100% full, configurable via `shots_per_full_tank` substitution). Rendered below the percentage in small font.
+- **Custom colour palette**: defined in `color:` block, used by both display lambda branches.
+- **Strapping-pin warning fix**: removed `ignore_strapping_warning` from GPIO2 backlight — it isn't a strapping pin on ESP32-S3 (those are GPIO0/3/45/46), so adding the flag *errors* on 2025.5.2. The brief's gotcha #2 is for ESP32 classic.
+
+Compile after polish: 7s, RAM 12.7%, Flash 49.1%.
+
+Skipped Phase 9 polish items (with rationale):
+- **Backlight idle dim** — no input source for "idle" detection on this build (touch is unused).
+- **HA push notification** — needs Home Assistant–side config, not firmware.
+- **LVGL arc gauge** — substantial display rewrite. Holding off until basic flash succeeds, so we have a known-good fallback.
+
 ## Phase 3 — first clean compile
 
 - VL53L1X external component: brief's `kahrendt/esphome@vl53l1x` is dead (branch removed). Switched to `m5k10/vl53l1x_sensor` (last commit 2026-04-11, actively maintained).
