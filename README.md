@@ -24,7 +24,7 @@ The original build brief — what the project set out to be — is in [§1–§1
 ## Roadmap (next session)
 
 - **Home Assistant integration**: native ESPHome integration — all entities auto-discover. Recipes, automation for low-water push notification, and dashboard cards in [`docs/home-assistant.md`](docs/home-assistant.md).
-- **MQTT broker + receiver + live UI** in a separate repo. Wireframe + topic schemas + Mosquitto compose recipe in [`docs/mqtt-architecture.md`](docs/mqtt-architecture.md). Once a broker is up, the firmware just needs an `mqtt:` block + a few publish actions on shot start/sample/end events.
+- **MQTT broker + receiver + live UI** in a separate repo. Wireframe + topic schemas + Mosquitto compose recipe in [`docs/mqtt-architecture.md`](docs/mqtt-architecture.md). The firmware-side patch — `mqtt:` block + publish actions on shot start/end — is pre-written in [`docs/mqtt-firmware-patch.md`](docs/mqtt-firmware-patch.md), ready to apply once the broker is reachable.
 - **3D-printed magnetic bracket** to replace blue-tack mount. Sensor will move; calibration anchors will need re-tuning (web UI numbers, no re-flash needed).
 - **Soldering** the Wago-clamped harness into permanent splices (optional — the Wagos are rated for permanent home wiring and aren't going anywhere).
 

@@ -25,8 +25,11 @@ esphome:
   name: $devicename
   friendly_name: $friendname
   # Required by the dala318/esphome-qmi8658 component (SensorLib backend).
+  # build_cache_dir keeps compiled framework objects across runs — typical
+  # incremental build drops from ~40 s to ~5 s after the first warm cache.
   platformio_options:
     board_build.flash_mode: dio
+    build_cache_dir: ${HOME}/.pio_cache_water_meter
   on_boot:
     # Treat boot as a motion event so the screen stays on for the first
     # idle window. Without this, last_motion_ms is 0 and the screen-off
@@ -202,12 +205,41 @@ logger:
   # have to be explicit.
   hardware_uart: UART0
   baud_rate: 115200
+  level: INFO        # global default; lets through our own ESP_LOGI ("backlight", "pump", "scale", "shot")
+                     # but mutes the m5k10 vl53l1x_sensor DEBUG firehose (per-tag filter doesn't reach external components)
   logs:
     qmi8658: INFO
     sensor: INFO
+    vl53l1x: INFO
 api:
 ota:
   - platform: esphome
+
+# MQTT — real-time shot telemetry to the home-server broker. Connection
+# failures are silent retry; the device runs fully without a broker.
+mqtt:
+  id: mqtt_client
+  broker: !secret mqtt_broker
+  port: 1883
+  client_id: coffee-tank
+  discovery: false                 # HA uses native API, not MQTT discovery
+  topic_prefix: coffee/device      # auto-published sensor states land here
+  birth_message:
+    topic: coffee/device/state
+    payload: online
+    retain: true
+  will_message:
+    topic: coffee/device/state
+    payload: offline
+    retain: true
+  on_connect:
+    - mqtt.publish:
+        topic: coffee/water/pct
+        retain: true
+        payload: !lambda |-
+          static char buf[8];
+          snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
+          return buf;
 
 # Built-in web UI on http://coffee-tank.local/ — live sensor states,
 # tunable controls, instant reads.
@@ -249,11 +281,11 @@ number:
     mode: box
   - platform: template
     name: "Pump Engage Count"
-    id: pump_sustain_cycles      # legacy id; field is now "samples-out-of-100"
-    min_value: 10
-    max_value: 100
+    id: pump_sustain_cycles      # legacy id; field is now "samples-out-of-40"
+    min_value: 4
+    max_value: 40
     step: 1
-    initial_value: 60          # 60 of last 100 samples (2s @ 50Hz) above threshold
+    initial_value: 24          # 24 of last 40 samples (2s @ 20Hz) above threshold
     optimistic: true
     restore_value: true
     mode: box
@@ -340,19 +372,22 @@ touchscreen:
     reset_pin: GPIO13
     on_touch:
       then:
-        # Instant tap-to-wake (the IMU loop reads last_motion_ms).
         - lambda: |-
             id(last_motion_ms) = millis();
             id(touch_start_ms) = millis();
-        # Arm the long-press timer; on_release will cancel it if the
-        # user lifts before 1.5s.
+            ESP_LOGI("touch", "down (shot_state=%u)", id(shot_state));
+
+            // Tap-to-dismiss DONE summary fires on touch-down so the gesture
+            // is responsive regardless of release timing or long-press race.
+            if (id(shot_state) == 4) {
+              id(shot_state) = 0;
+              ESP_LOGI("touch", "DONE dismissed");
+            }
         - script.execute: long_press_timer
     on_release:
       then:
         - script.stop: long_press_timer
         - lambda: |-
-            // If the long-press timer already fired, skip the tap/double-tap
-            // path so we don't double-handle the same gesture.
             if (id(long_press_handled)) {
               id(long_press_handled) = false;
               return;
@@ -361,12 +396,9 @@ touchscreen:
             uint32_t now = millis();
             uint32_t duration = now - id(touch_start_ms);
             if (duration >= 500) {
-              // 500ms <= duration < 1500ms: ambiguous (slow tap or
-              // aborted long-press). Ignore.
               return;
             }
 
-            // Quick tap. Check for double-tap (previous tap within 400ms).
             uint32_t since_last = now - id(last_tap_ms);
             id(last_tap_ms) = now;
 
@@ -381,7 +413,7 @@ touchscreen:
                 call.perform();
               }
             } else {
-              ESP_LOGD("touch", "tap");
+              ESP_LOGI("touch", "tap (duration=%ums)", duration);
             }
 
 output:
@@ -435,12 +467,12 @@ interval:
               if (id(tank_pct_is_full)) snprintf(buf, sizeof(buf), "FULL");
               else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
-              // Done: final weight
+              // Done: final weight as headline
               snprintf(buf, sizeof(buf), "%.0fg", id(current_weight_g));
             } else {
-              // Live shot: elapsed seconds
-              float elapsed = (millis() - id(shot_start_ms)) / 1000.0f;
-              snprintf(buf, sizeof(buf), "%.1fs", elapsed);
+              // Live shot: weight is the headline (was elapsed seconds).
+              // Seconds moves to the subtitle below.
+              snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
             }
             return buf;
       - lvgl.widget.update:
@@ -470,11 +502,12 @@ interval:
             } else if (st == 1) {
               snprintf(buf, sizeof(buf), "preinfusion");
             } else if (st == 2 || st == 3) {
-              snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
+              // Live shot: subtitle is the elapsed time (grams are headline).
+              float elapsed = (millis() - id(shot_start_ms)) / 1000.0f;
+              snprintf(buf, sizeof(buf), "%.1fs", elapsed);
             } else { // 4 = DONE
               float pump_s = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
-              snprintf(buf, sizeof(buf), "%.1fs  %.1fg",
-                       pump_s, id(current_weight_g));
+              snprintf(buf, sizeof(buf), "%.1fs", pump_s);
             }
             return buf;
       - lvgl.label.update:
@@ -489,9 +522,21 @@ interval:
             }
             // Live shot / done: brighter for visibility while pulling.
             return lv_color_hex(0xE8E8E8);
+      - lvgl.widget.update:
+          id: scale_indicator
+          hidden: !lambda |-
+            // Show the dot when we've heard from the Acaia within the
+            // last 5 seconds. last_acaia_activity_ms is stamped on every
+            // BLE adv from the scale and on every weight notification.
+            uint32_t last = id(last_acaia_activity_ms);
+            if (last == 0) return true;
+            return (millis() - last) > 5000;
 
-  # IMU vibration loop @ 50 Hz — drives backlight wake AND pump detection.
-  - interval: 20ms
+  # IMU vibration loop @ 20 Hz — drives backlight wake AND pump detection.
+  # Was 50 Hz (20 ms) but I²C contention on bus_internal (shared with the
+  # touchscreen) caused stuck-bus reboots. 50 ms is comfortably below the
+  # 30 ms component budget and unties the IMU from the touch IRQ timing.
+  - interval: 50ms
     then:
       - lambda: |-
           // Threshold is in G (qmi8658 reports accel in G, not m/s²).
@@ -554,13 +599,20 @@ interval:
             // BLE follows last_acaia_activity_ms (below).
           }
 
-          // ---- BLE follows scale presence ----
-          // Enabled when we've recently seen Acaia adv or notifications;
-          // disabled after 30s of silence so the scale can auto-power-off.
+          // ---- BLE follows display-awake state ----
+          // Rule: BLE on when display is awake AND scale is around (connected
+          // or recently advertising). When display sleeps (5 min no motion),
+          // drop BLE regardless of scale state — that way a forgotten-on Lunar
+          // can auto-power-off rather than being held alive by us. When the
+          // scale is turned on while we're asleep, the on_ble_advertise hook
+          // wakes the display, which re-engages BLE on the next loop tick.
           static const uint32_t BLE_IDLE_MS = 30000;
-          bool ble_should_be_on =
+          bool ble_connected = id(lunar_ble).connected();
+          bool scale_seen_recently =
             (id(last_acaia_activity_ms) > 0) &&
             ((millis() - id(last_acaia_activity_ms)) < BLE_IDLE_MS);
+          bool ble_should_be_on =
+            id(backlight_is_on) && (ble_connected || scale_seen_recently);
           if (ble_should_be_on != id(ble_currently_enabled)) {
             id(ble_currently_enabled) = ble_should_be_on;
             id(lunar_ble).set_enabled(ble_should_be_on);
@@ -575,12 +627,12 @@ interval:
           //   drawer/footstep = sharp transient; raw |delta| spikes for
           //           a handful of samples then DECAYS. Total time above
           //           floor: under 1 second.
-          // At 50 Hz (20ms cycle) a 100-sample window is exactly 2s.
+          // At 20 Hz (50ms cycle) a 40-sample window is exactly 2s.
           // Pump fills ~70-90% of those slots; a drawer fills <30%.
           // Engage at 60%, disengage at 20% — with a 30% margin between
           // them (hysteresis) AND a 30% margin from the worst noise.
           float v_thresh = id(pump_engage_threshold).state;
-          static const uint8_t WIN_PUMP = 100;
+          static const uint8_t WIN_PUMP = 40;
           static uint8_t pump_hist[WIN_PUMP] = {0};
           static uint8_t pump_idx = 0;
           pump_hist[pump_idx] = (delta > v_thresh) ? 1 : 0;
@@ -629,8 +681,20 @@ interval:
               ESP_LOGI("shot",
                        "DONE | duration=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
                        duration / 1000.0f, final_g, peak, tankp);
-              id(shot_end_display_until_ms) = now + 3000;
+              // Hold the DONE summary for 60s — gives the user time to
+              // read it while sipping. Tap the screen to dismiss earlier.
+              id(shot_end_display_until_ms) = now + 60000;
               id(shot_state) = 4;       // DONE_DISPLAY
+
+              // MQTT: emit shot/end summary for the dashboard.
+              char mqtt_buf[256];
+              snprintf(mqtt_buf, sizeof(mqtt_buf),
+                "{\"shot_id\":\"%u\",\"duration_s\":%.1f,\"final_weight_g\":%.1f,"
+                "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f}",
+                (unsigned) id(shot_start_ms),
+                duration / 1000.0f, final_g, peak,
+                std::isnan(tankp) ? -1.0f : tankp);
+              id(mqtt_client).publish("coffee/shot/end", mqtt_buf);
             }
           }
 
@@ -671,7 +735,7 @@ font:
   - file: "gfonts://Roboto@500"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%FILRUaefghilnoprstu"
+    glyphs: "0123456789 .~%EFILRUaefghilnoprstu"
 
 display:
   - platform: ili9xxx
@@ -730,6 +794,22 @@ lvgl:
               bg_opa: TRANSP
               border_opa: TRANSP
               pad_all: 0
+        # Scale-connected dot. Bluetooth-blue indicator above the % digit.
+        # Visible when Acaia weight notifications are flowing (≤ 5 s old).
+        # Implementation note: a dot, not a glyph, to avoid pulling in a
+        # symbol font right now. Easy to swap for a scale icon later.
+        - obj:
+            id: scale_indicator
+            align: CENTER
+            y: -55
+            width: 10
+            height: 10
+            radius: 5
+            bg_color: 0x0099FF
+            bg_opa: COVER
+            border_opa: TRANSP
+            pad_all: 0
+            hidden: true
         # Big centred percentage / shot timer.
         - label:
             id: pct_label
@@ -760,17 +840,42 @@ external_components:
       path: components
     components: [qmi8658, acaia]
 
+# Last reset reason — published once at boot, visible in the web UI and
+# via the API. Saves us scraping serial logs to find out why it rebooted.
+text_sensor:
+  - platform: template
+    name: "Last Reset Reason"
+    id: last_reset_reason
+    icon: "mdi:restart-alert"
+    update_interval: 60s   # value never changes post-boot, but a slow heartbeat keeps the web UI populated
+    lambda: |-
+      esp_reset_reason_t r = esp_reset_reason();
+      switch (r) {
+        case ESP_RST_POWERON:  return {"power-on"};
+        case ESP_RST_EXT:      return {"external-pin"};
+        case ESP_RST_SW:       return {"software-restart"};
+        case ESP_RST_PANIC:    return {"panic / abort"};
+        case ESP_RST_INT_WDT:  return {"interrupt-watchdog"};
+        case ESP_RST_TASK_WDT: return {"task-watchdog"};
+        case ESP_RST_WDT:      return {"other-watchdog"};
+        case ESP_RST_DEEPSLEEP:return {"deep-sleep-wake"};
+        case ESP_RST_BROWNOUT: return {"brownout"};
+        case ESP_RST_SDIO:     return {"sdio"};
+        default:               return {"unknown"};
+      }
+
 sensor:
   # 6-axis IMU on the internal I²C bus — used for vibration-based
   # backlight wake.
   - platform: qmi8658
     i2c_id: bus_internal
     address: 0x6B
-    # 50 Hz sampling — fast enough that drawer ringdown (which decays
-    # in well under a second) can't sustain across our 2-second window,
-    # while pump vibration trivially does. See pump-detection lambda
-    # for the algorithm.
-    update_interval: 20ms
+    # 20 Hz sampling — was 50 Hz but bus_internal contention caused
+    # I²C stuck-bus → watchdog reboots. Drawer ringdown still decays
+    # well within our 2-second sustain window; pump vibration still
+    # fills the window trivially. See pump-detection lambda for the
+    # algorithm.
+    update_interval: 50ms
     acceleration_range: 4G
     acceleration_x:
       id: accel_x
@@ -787,9 +892,17 @@ sensor:
     address: 0x29
     name: "Tank Distance"
     id: tank_distance
-    update_interval: 200ms
-    # Tank is ~30–200mm; SHORT mode (up to 1.3m) gives best short-range immunity to ambient IR.
-    distance_mode: SHORT
+    # 100 ms poll vs the 95 ms timing budget = laser ranging near-continuously.
+    # Self-heat keeps the sensor's optical window above dew point, which
+    # otherwise fogs as the espresso machine cools and condenses inside the
+    # lid. Bus_external is uncontended so the higher rate is safe.
+    update_interval: 100ms
+    # LONG mode (up to 3.6m). SHORT (1.3m) was a problem with the lid open:
+    # the laser shoots into the room and out-of-range reads as NaN, which
+    # our lambda interprets as "dead zone → FULL". LONG mode returns real
+    # 3m readings instead, which extrapolate to 0% on the calibration.
+    # Tank is dark under the closed lid so ambient IR is not a concern.
+    distance_mode: LONG
 
   # Display-friendly mirrors of the raw sensors. Underlying sensors keep
   # SI units (m, kg) because downstream lambdas depend on them.
@@ -805,6 +918,7 @@ sensor:
 
   - platform: template
     name: "Scale Weight (g)"
+    state_topic: coffee/scale/weight
     unit_of_measurement: "g"
     accuracy_decimals: 1
     update_interval: 200ms
@@ -816,6 +930,7 @@ sensor:
   - platform: template
     name: "Tank Percent Full"
     id: tank_pct
+    state_topic: coffee/water/pct
     unit_of_measurement: "%"
     accuracy_decimals: 0
     update_interval: 200ms
@@ -972,6 +1087,14 @@ sensor:
                        g, id(tank_pct_at_shot_start), preinf_ms / 1000.0f);
               id(first_drop_ms) = now;
               id(shot_start_ms) = (preinf_ms > 0) ? id(pump_on_ms) : now;
+
+              // MQTT: emit shot/start event for the dashboard.
+              char mqtt_buf[160];
+              snprintf(mqtt_buf, sizeof(mqtt_buf),
+                "{\"shot_id\":\"%u\",\"tank_pct_at_start\":%.0f,\"device\":\"coffee-tank\"}",
+                (unsigned) id(shot_start_ms),
+                std::isnan(id(tank_pct_at_shot_start)) ? -1.0f : id(tank_pct_at_shot_start));
+              id(mqtt_client).publish("coffee/shot/start", mqtt_buf);
             }
             // EXTRACTING: refresh "last activity" timestamp whenever
             // weight rises significantly. We re-purpose pump_off_ms
@@ -984,6 +1107,7 @@ sensor:
     flow:
       id: scale_flow
       name: "Scale Flow"
+      state_topic: coffee/scale/flow
       filters:
         - lambda: |-
             // Track peak flow during a live shot.
