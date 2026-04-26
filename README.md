@@ -1,8 +1,50 @@
-# Coffee Tank Water Level Sensor — Build Brief
+# Coffee Tank Water Level Sensor
 
-> **For: Claude Code with shell access on the Mac Mini**
 > **Project owner: Richard**
-> **Status:** Original brief complete (mounted, calibrated, water-level dial). Layered on: LVGL watch face, IMU vibration-driven backlight, capacitive touch (tap / double-tap / long-press), and BLE shot-logging via Acaia Lunar with state-machine + display-mode switching. Pending: Lunar MAC address + MQTT broker (see [docs/mqtt-architecture.md](docs/mqtt-architecture.md)). See [CHANGELOG.md](CHANGELOG.md) for the full timeline.
+> **Hardware**: Waveshare ESP32-S3-Touch-LCD-1.28-B + PiicoDev VL53L1X laser ToF + Acaia Lunar BLE scale
+> **Machine**: ECM Synchronika E61 paddle
+
+The original build brief — what the project set out to be — is in [§1–§11 below](#1-project-context). This top section documents the current state and roadmap.
+
+## Current capabilities
+
+- **Round LVGL watch-face dial** showing water % (0–85%), `FULL` above the calibration cliff, `REFILL` at <15%
+- **Calibrated piecewise** with sensor-MAX (wobble undershoots) at zero/+5cm/+10cm physical marks → 0/25/50%
+- **Outlier-tolerant**: 31-sample buffer, NaN-aware, immune to footsteps/drawer slams (75th-percentile previously, MAX now)
+- **Touchscreen** (CST816): tap to wake, double-tap full↔dim brightness, long-press 1.5 s to snooze REFILL warning 30 min
+- **IMU backlight wake** (QMI8658, 50 Hz): screen-off after 5 min idle, wakes on any vibration ≥1 s sustained
+- **BLE Acaia Lunar 2021** (Pyxis-protocol, custom-patched component): live weight + flow rate
+- **Scale-driven shot detection**: weight rise > 0.1 g/sample → EXTRACTING; stable ≥5 s → DONE; <8 s discarded
+- **IMU pump-vibration detection** (50 Hz, 100-sample sustain window): kitchen-noise tolerant, used for preinfusion timing
+- **Display modes** auto-switch: water% (idle) → shot timer + live weight (during pour) → final stats (3 s) → back
+- **BLE follows scale presence**: only paired while the Acaia is broadcasting; goes to sleep with it (preserves scale battery)
+- **Web UI** at `http://coffee-tank.local/` for live tuning of every threshold without re-flashing
+- **Mounted, calibrated**, end-to-end working on real shots
+
+## Roadmap (next session)
+
+- **MQTT broker + receiver + live UI** in a separate repo. Wireframe + topic schemas + Mosquitto compose recipe in [`docs/mqtt-architecture.md`](docs/mqtt-architecture.md). Once a broker is up, the firmware just needs an `mqtt:` block + a few publish actions on shot start/sample/end events.
+- **3D-printed magnetic bracket** to replace blue-tack mount. Sensor will move; calibration anchors will need re-tuning (web UI numbers, no re-flash needed).
+- **Soldering** the Wago-clamped harness into permanent splices (optional — the Wagos are rated for permanent home wiring and aren't going anywhere).
+
+## Memory & headroom
+
+After streamlining (2026-04-26): RAM 19.1%, Flash 86.3%. Adding MQTT will put us around 88% — comfortable.
+
+## Quick reference for working on this
+
+- **Repo lives at** `~/Documents/github/water-meter/` (deviation from original brief — see [§5](#5-repo-structure-to-create-in-phase-1)).
+- **ESPHome via pipx** not Docker (deviation from brief — see [CHANGELOG.md](CHANGELOG.md) Phase 1).
+- **Build/flash**: `esphome run firmware/coffee-tank.yaml --device coffee-tank.local`
+- **Live logs**: `esphome logs firmware/coffee-tank.yaml --device coffee-tank.local`
+- **Web UI**: `http://coffee-tank.local/` (live values + threshold sliders)
+- **Lunar MAC** is hard-coded in [`firmware/coffee-tank.yaml`](firmware/coffee-tank.yaml) `acaia_mac` substitution; Lunar 2021 model only.
+
+---
+
+> **Original brief follows below for historical context.** Most of the original Phase plan is complete; deviations are noted in `CHANGELOG.md`.
+
+# Coffee Tank Water Level Sensor — Build Brief
 
 ## 1. Project context
 

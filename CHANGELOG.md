@@ -2,6 +2,65 @@
 
 Per-phase progress log. See `README.md` for the full build brief.
 
+## Pass 6 — Tank calibration + streamlining (2026-04-26 PM)
+
+Live-on-machine tuning session. Replaced the linear empty/full
+calibration with a piecewise interpolation against Richard's physical
+marks on the tank side, and changed the upper-bound behaviour to a
+clean **FULL** state when the sensor's beyond its reliable range.
+
+- **Sensor moved to dead-centre of the lid** (vs offset blue-tack). Re-calibrated.
+- **Algorithm change**: from 75th-percentile median to **MAX of valid recent readings**. Wobble produces only-shorter readings (lid bounces, ripples), so the maximum is closest to physical truth.
+- **Piecewise calibration** with 3 anchors (centred sensor):
+  - sensor 211 mm → 0% (zero / float trip)
+  - sensor 134 mm → 25% (+5 cm)
+  - sensor 80 mm → 50% (+10 cm)
+  - linear extrapolation past 50% using 134→80 slope
+- **Buffer pushes NaN entries** so it self-clears when sensor goes silent. All-NaN buffer (over 31 samples × 200 ms = 6 s) → forced to 100% with FULL flag.
+- **`tank_pct_is_full`** global driven by either:
+  - all-NaN buffer (sensor truly dead-zoned), OR
+  - calibrated pct ≥ tunable threshold (default 85%)
+  - When set: dial swaps to "FULL" text, arc fills green ring fully, subtitle pegs at "~70 shots".
+- **Web-UI tunables** for all calibration knobs: `Pump Engage Threshold`, `Pump Engage Count`, `Full Display Threshold (%)`. No-OTA tuning.
+- **Streamlining for the upcoming MQTT work**:
+  - Removed `tank_pct_stale` (unreachable now), `tank_empty_runtime` / `tank_full_runtime` (replaced by piecewise consts), `font_tiny` (unreferenced), `Vibration Score` debug sensor, `captive_portal:` block, `wifi.ap` fallback.
+  - Trimmed `font_small` glyphs from full-ASCII to actually-rendered chars.
+  - Flash 87.2% → 86.3%; ~17 KB freed for MQTT.
+
+## Pass 5 — kitchen-tolerant pump detection + scale-driven shots + BLE/scale-battery decoupling (2026-04-26 AM)
+
+Real-world testing over Richard's morning coffees exposed every
+fragility of Pass 4's IMU pump detection. Iterated three completely
+different approaches before settling on the right shape.
+
+**Pump detection rewrite (50 Hz, sustain-count window)**
+- Original 4 Hz EMA approach couldn't separate pump vibration from drawer slams (similar amplitudes; mounting wobble made transients look sustained via EMA decay).
+- New approach: bump QMI8658 + interval lambda from 250 ms to **20 ms (50 Hz)**, count raw |Δ| above threshold over a **100-sample sliding window (2 s)**. Drawer ringdown decays in <1 s → fills <30 % of window. Pump fills 60–90 %.
+- Tunable per-sample threshold (default 0.0005 G after live calibration) and engage count (default 60 of 100), both in the web UI.
+- Boot-trigger bug fix: `prev_accel_mag` was initialised in m/s² but the QMI reports in G — first sample produced a delta of 8.8 → instant phantom pump-on. Re-init to 1.0 G + first-sample skip.
+
+**Scale-driven shot detection**
+- Replaces IMU-only shot triggering. Shot starts when scale weight crosses 1 g rising at 0.1–5 g/sample (excludes 200 g cup-slap false positives). Ends when weight is stable for 5 s. Discarded if total <8 s.
+- IMU pump detection still runs in parallel; if pump-on is detected within 60 s of scale-shot-start, preinfusion is recorded as the gap. Otherwise preinf=0.
+- Done with this design after both signals worked end-to-end on the live machine.
+
+**BLE follows Acaia presence** (preserves scale battery)
+- Earlier behaviour woke BLE on any kitchen vibration → kept the Acaia paired even when it was on the bench → battery drain.
+- Now: BLE only enabled while we've recently heard the Acaia (BLE adv OR live weight notifications). 30 s silence → disable. on_ble_advertise also wakes the screen so turning the scale on lights up the dial.
+- Net: device + scale both fully sleep between sessions. Real validation against Richard's actual usage pattern (2–3 shots/day in deliberate sessions).
+
+**Acaia Lunar 2021 (Pyxis) BLE protocol patch**
+- The vendored open-lcc/esphome-acaia-component targets pre-2021 Lunars (single bidirectional characteristic at 00001820 / 00002a80). Richard has the newer Lunar 2021 / AL008+ which uses Microchip Transparent UART with TWO separate characteristics (write 49535343-8841-... / notify 49535343-1e4d-...).
+- Patched the vendored component: split `char_handle_` into `notify_handle_` + `write_handle_`, look up both during ESP_GATTC_SEARCH_CMPL_EVT, register notify on the notify handle, write on the write handle.
+- Verified live: 31.5 g brush placed/removed produces clean 10 Hz weight notifications.
+
+**Tank % robust filter (pre-Pass 6 noise rework)**
+- Bimodal sensor data discovered: 30–40 % NaN rate at partial fill, plus alternating between true water surface and shorter off-axis returns.
+- Implemented 9 → 21 → 31-sample median (later overhauled in Pass 6 to MAX), 5 s staleness fallback, dead-zone NaN→100% special case, animation EMA at α=0.10 for visually calm dial.
+
+**Web UI live-tunables introduced** (Pass 5 final piece)
+- `web_server` v3 enabled. Made `Pump Engage Threshold`, `Pump Disengage Threshold`, `Pump Engage Count`, `Tank Empty (mm)`, `Tank Full (mm)`, `Full Display Threshold (%)` all `number:` entities so Richard could tune live without re-flashing — the iteration cycle was killing him.
+
 ## Pass 4 — Acaia Lunar BLE + shot detection + display modes (2026-04-26)
 
 Built overnight (Richard left bypass permissions on). Brings the
