@@ -120,6 +120,10 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  - id: pump_on_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
   - id: pump_off_ms
     type: uint32_t
     initial_value: '0'
@@ -225,10 +229,13 @@ number:
   - platform: template
     name: "Pump Engage Threshold"
     id: pump_engage_threshold
-    min_value: 0.001
+    # Raw |delta| per IMU sample. Calibrated against Synchronika E61
+    # at 50Hz sampling — pump produces |delta| in the 0.0005-0.005G
+    # range; drawer slams produce 0.005+ peaks but only briefly.
+    min_value: 0.0001
     max_value: 0.050
-    step: 0.001
-    initial_value: 0.005
+    step: 0.0001
+    initial_value: 0.0005
     optimistic: true
     restore_value: true
     mode: box
@@ -243,12 +250,12 @@ number:
     restore_value: true
     mode: box
   - platform: template
-    name: "Pump Sustain Cycles"
-    id: pump_sustain_cycles
-    min_value: 1
-    max_value: 20
+    name: "Pump Engage Count"
+    id: pump_sustain_cycles      # legacy id; field is now "samples-out-of-100"
+    min_value: 10
+    max_value: 100
     step: 1
-    initial_value: 4         # 4 cycles @ 250ms = 1 second sustained
+    initial_value: 60          # 60 of last 100 samples (2s @ 50Hz) above threshold
     optimistic: true
     restore_value: true
     mode: box
@@ -477,8 +484,8 @@ interval:
             // Live shot / done: brighter for visibility while pulling.
             return lv_color_hex(0xE8E8E8);
 
-  # IMU vibration -> backlight wake / 5-min idle off.
-  - interval: 250ms  # match the QMI8658 update cadence
+  # IMU vibration loop @ 50 Hz — drives backlight wake AND pump detection.
+  - interval: 20ms
     then:
       - lambda: |-
           // Threshold is in G (qmi8658 reports accel in G, not m/s²).
@@ -555,12 +562,46 @@ interval:
                      ble_should_be_on ? "enabled" : "disabled");
           }
 
-          // Vibration detection retained ONLY for backlight wake.
-          // Pump-based shot detection abandoned — kitchen noise is too
-          // close to pump signal to discriminate, and the sensor mount
-          // will change once Richard prints a real bracket. Shot
-          // detection moved entirely to scale weight (see scale_weight
-          // filter elsewhere in this file).
+          // ---- Pump detection: 100-sample sustained-percentage window ----
+          // The signal-vs-noise truth:
+          //   pump  = sustained periodic vibration; raw |delta| > floor
+          //           on the vast majority of samples for many seconds
+          //   drawer/footstep = sharp transient; raw |delta| spikes for
+          //           a handful of samples then DECAYS. Total time above
+          //           floor: under 1 second.
+          // At 50 Hz (20ms cycle) a 100-sample window is exactly 2s.
+          // Pump fills ~70-90% of those slots; a drawer fills <30%.
+          // Engage at 60%, disengage at 20% — with a 30% margin between
+          // them (hysteresis) AND a 30% margin from the worst noise.
+          float v_thresh = id(pump_engage_threshold).state;
+          static const uint8_t WIN_PUMP = 100;
+          static uint8_t pump_hist[WIN_PUMP] = {0};
+          static uint8_t pump_idx = 0;
+          pump_hist[pump_idx] = (delta > v_thresh) ? 1 : 0;
+          pump_idx = (pump_idx + 1) % WIN_PUMP;
+
+          uint16_t above_count = 0;
+          for (uint8_t i = 0; i < WIN_PUMP; i++) above_count += pump_hist[i];
+
+          uint16_t engage_count    = (uint16_t) id(pump_sustain_cycles).state;
+          uint16_t disengage_count = engage_count / 3;  // hysteresis: 1/3 of engage
+
+          bool was_on = id(pump_running);
+          bool pump_on = was_on ? (above_count > disengage_count)
+                                : (above_count >= engage_count);
+
+          if (pump_on != was_on) {
+            id(pump_running) = pump_on;
+            uint32_t now = millis();
+            if (pump_on) {
+              id(pump_on_ms) = now;
+              ESP_LOGI("pump", "ON  count=%u/%u v_thresh=%.4f",
+                       above_count, WIN_PUMP, v_thresh);
+            } else {
+              ESP_LOGI("pump", "OFF count=%u/%u",
+                       above_count, WIN_PUMP);
+            }
+          }
 
           // ---- Scale-driven shot-end timer ----
           // pump_off_ms is repurposed by the scale filter as
@@ -723,9 +764,11 @@ sensor:
   - platform: qmi8658
     i2c_id: bus_internal
     address: 0x6B
-    # Slower than v1's 100ms — less RAM/CPU pressure, still fast enough
-    # for vibration detection (pump runs for 25–35 s).
-    update_interval: 250ms
+    # 50 Hz sampling — fast enough that drawer ringdown (which decays
+    # in well under a second) can't sustain across our 2-second window,
+    # while pump vibration trivially does. See pump-detection lambda
+    # for the algorithm.
+    update_interval: 20ms
     acceleration_range: 4G
     acceleration_x:
       id: accel_x
@@ -854,7 +897,12 @@ sensor:
           while (j >= 0 && vals[j] > v) { vals[j+1] = vals[j]; j--; }
           vals[j+1] = v;
         }
-        dist_mm = vals[n / 2];   // median (or upper-mid when even)
+        // 75th percentile, NOT median. Noise from sensor wobble always
+        // produces SHORTER distances (laser bounces off the lid instead
+        // of the water surface), never longer ones. Picking the upper
+        // quartile anchors us in the "real water surface" cluster
+        // regardless of how often the wobble shows up.
+        dist_mm = vals[(n * 3) / 4];
       }
 
       if (dist_mm < full)  dist_mm = full;
@@ -919,8 +967,17 @@ sensor:
               id(peak_flow_g_s) = 0.0f;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
-              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%%)",
-                       g, id(tank_pct_at_shot_start));
+              // Preinfusion = how long ago the pump was detected.
+              // If pump_on_ms is recent (<60s) we have a real measurement;
+              // if stale or zero, IMU missed it -> log preinf=0.
+              uint32_t preinf_ms = 0;
+              if (id(pump_on_ms) > 0 && (now - id(pump_on_ms)) < 60000) {
+                preinf_ms = now - id(pump_on_ms);
+              }
+              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%% preinf=%.1fs)",
+                       g, id(tank_pct_at_shot_start), preinf_ms / 1000.0f);
+              id(first_drop_ms) = now;
+              id(shot_start_ms) = (preinf_ms > 0) ? id(pump_on_ms) : now;
             }
             // EXTRACTING: refresh "last activity" timestamp whenever
             // weight rises significantly. We re-purpose pump_off_ms
