@@ -141,6 +141,17 @@ globals:
     type: float
     initial_value: '100.0f'
     restore_value: false
+  # Last time we heard from the Acaia (advertisement OR weight
+  # notification). BLE client is disabled when this gets stale, so
+  # the scale can auto-power-off without us holding it open.
+  - id: last_acaia_activity_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: ble_currently_enabled
+    type: bool
+    initial_value: 'true'
+    restore_value: false
 
 # Long-press timer. Started on every on_touch; stopped on on_release.
 # If it survives 1500ms (i.e. user still holding) it fires the long-press
@@ -231,6 +242,16 @@ number:
     optimistic: true
     restore_value: true
     mode: box
+  - platform: template
+    name: "Pump Sustain Cycles"
+    id: pump_sustain_cycles
+    min_value: 1
+    max_value: 20
+    step: 1
+    initial_value: 4         # 4 cycles @ 250ms = 1 second sustained
+    optimistic: true
+    restore_value: true
+    mode: box
 
 # Two I²C buses: internal (touch + IMU, unused) and external (sensor)
 i2c:
@@ -258,6 +279,23 @@ esp32_ble_tracker:
     interval: 1100ms
     window: 300ms
     active: true
+  # Wake-on-Acaia: when the Lunar starts advertising (i.e. user just
+  # turned it on), stamp last_motion_ms so the IMU loop wakes the
+  # backlight and re-enables the BLE client on its next 250ms cycle.
+  # The tracker keeps scanning regardless of ble_client state, so this
+  # works even with BLE client disabled.
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          std::string name = x.get_name();
+          if (name.empty()) return;
+          if (name.find("LUNAR") != std::string::npos ||
+              name.find("PROCH") != std::string::npos) {
+            // Acaia is on. Wake screen + register as activity so the
+            // BLE client stays enabled.
+            id(last_motion_ms) = millis();
+            id(last_acaia_activity_ms) = millis();
+          }
 
 # BLE central client for the Acaia Lunar. Until acaia_mac substitution is
 # set to a real address, this scans and never connects (no harm done).
@@ -358,17 +396,18 @@ interval:
       - lambda: |-
           float target_p = id(tank_pct).state;
           float target_s = id(shots_remaining).state;
-          // Slower easing (0.15) gives ~500ms visual settling — masks
-          // any residual jitter from the median-filtered tank_pct without
-          // being noticeably laggy on real level changes.
+          // Slow easing (0.10) — ~1s visual settling. Combined with the
+          // 31-sample median input filter, the dial responds smoothly
+          // to genuine level changes (refills) and ignores brief
+          // disturbances from footsteps/door-slams.
           if (!std::isnan(target_p)) {
-            id(animated_pct) += (target_p - id(animated_pct)) * 0.15f;
+            id(animated_pct) += (target_p - id(animated_pct)) * 0.10f;
             id(tank_pct_stale) = false;
           } else {
             id(tank_pct_stale) = true;
           }
           if (!std::isnan(target_s)) {
-            id(animated_shots) += (target_s - id(animated_shots)) * 0.15f;
+            id(animated_shots) += (target_s - id(animated_shots)) * 0.10f;
           }
       - lvgl.arc.update:
           id: water_arc
@@ -497,65 +536,60 @@ interval:
               call.set_brightness(id(user_brightness_dim) ? 0.3f : 1.0f);
             }
             call.perform();
+            // BLE state is NOT tied to backlight — kitchen vibration
+            // shouldn't keep the scale paired and draining battery.
+            // BLE follows last_acaia_activity_ms (below).
           }
 
-          // ---- Pump detection with hysteresis ----
-          // Thresholds are LIVE-TUNABLE from the web UI / API; no need
-          // to re-flash. Defaults: engage 0.005, disengage 0.003.
-          bool was_on = id(pump_running);
-          float v = id(vibration_score);
-          float engage = id(pump_engage_threshold).state;
-          float disengage = id(pump_disengage_threshold).state;
-          bool pump_on = was_on ? (v > disengage) : (v > engage);
+          // ---- BLE follows scale presence ----
+          // Enabled when we've recently seen Acaia adv or notifications;
+          // disabled after 30s of silence so the scale can auto-power-off.
+          static const uint32_t BLE_IDLE_MS = 30000;
+          bool ble_should_be_on =
+            (id(last_acaia_activity_ms) > 0) &&
+            ((millis() - id(last_acaia_activity_ms)) < BLE_IDLE_MS);
+          if (ble_should_be_on != id(ble_currently_enabled)) {
+            id(ble_currently_enabled) = ble_should_be_on;
+            id(lunar_ble).set_enabled(ble_should_be_on);
+            ESP_LOGI("ble", "lunar BLE %s",
+                     ble_should_be_on ? "enabled" : "disabled");
+          }
 
-          if (pump_on != was_on) {
-            id(pump_running) = pump_on;
+          // Vibration detection retained ONLY for backlight wake.
+          // Pump-based shot detection abandoned — kitchen noise is too
+          // close to pump signal to discriminate, and the sensor mount
+          // will change once Richard prints a real bracket. Shot
+          // detection moved entirely to scale weight (see scale_weight
+          // filter elsewhere in this file).
+
+          // ---- Scale-driven shot-end timer ----
+          // pump_off_ms is repurposed by the scale filter as
+          // "last_significant_weight_rise_ms". If weight has been
+          // stable for 5s, finalise the shot.
+          if (id(shot_state) == 2 && (millis() - id(pump_off_ms)) > 5000) {
             uint32_t now = millis();
-            if (pump_on) {
-              // Rising edge: shot starts.
-              id(shot_state) = 1;            // PREINFUSION
-              id(shot_start_ms) = now;
-              id(first_drop_ms) = 0;
-              id(peak_flow_g_s) = 0.0f;
-              id(tank_pct_at_shot_start) = id(tank_pct).has_state()
-                ? id(tank_pct).state : NAN;
-              id(vibration_peak_in_burst) = id(vibration_score);  // reset peak
-              ESP_LOGI("shot", "PUMP ON -> PREINFUSION (tank=%.0f%% engage_score=%.4f)",
-                       id(tank_pct_at_shot_start), id(vibration_score));
+            uint32_t duration = id(pump_off_ms) - id(shot_start_ms);
+            float final_g = id(current_weight_g);
+            float peak    = id(peak_flow_g_s);
+            float tankp   = id(tank_pct_at_shot_start);
+
+            if (duration < 8000) {
+              // Too short — cup placement, not a real shot.
+              ESP_LOGI("shot", "discarded (duration=%.1fs final=%.1fg)",
+                       duration / 1000.0f, final_g);
+              id(shot_state) = 0;
             } else {
-              // Falling edge: pump off, enter settling.
-              if (id(shot_state) == 1 || id(shot_state) == 2) {
-                id(shot_state) = 3;          // SETTLING
-                id(pump_off_ms) = now;
-                ESP_LOGI("shot", "PUMP OFF -> SETTLING (peak_score=%.4f)",
-                         id(vibration_peak_in_burst));
-              }
+              ESP_LOGI("shot",
+                       "DONE | duration=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
+                       duration / 1000.0f, final_g, peak, tankp);
+              id(shot_end_display_until_ms) = now + 3000;
+              id(shot_state) = 4;       // DONE_DISPLAY
             }
           }
 
-          // ---- Settling -> emit summary ----
-          if (id(shot_state) == 3 && (millis() - id(pump_off_ms)) > 5000) {
-            uint32_t now = millis();
-            uint32_t pump_dur = id(pump_off_ms) - id(shot_start_ms);
-            uint32_t preinf = (id(first_drop_ms) > 0)
-              ? (id(first_drop_ms) - id(shot_start_ms)) : 0;
-            float final_g = id(current_weight_g);
-            float peak = id(peak_flow_g_s);
-            float tankp = id(tank_pct_at_shot_start);
-
-            ESP_LOGI("shot",
-                     "DONE | pump=%.1fs preinf=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
-                     pump_dur / 1000.0f, preinf / 1000.0f,
-                     final_g, peak, tankp);
-
-            // Hold the final stats on screen for 3s.
-            id(shot_end_display_until_ms) = now + 3000;
-            id(shot_state) = 4;              // DONE_DISPLAY
-          }
-
-          // ---- Done-display window expires -> back to IDLE ----
+          // Done-display timer expires -> back to IDLE.
           if (id(shot_state) == 4 && millis() > id(shot_end_display_until_ms)) {
-            id(shot_state) = 0;              // IDLE
+            id(shot_state) = 0;
           }
 
 # Watch-face palette. Hex literals are easiest to use inline in LVGL configs;
@@ -770,12 +804,19 @@ sensor:
       const float empty = $tank_empty_mm;
       const float full  = $tank_full_mm;
 
-      // 9-sample median window. With ~40% NaN rate at 200ms cadence we
-      // average 5–6 valid samples per window — comfortably enough for a
-      // robust median.
-      static const uint8_t WIN = 9;
-      static const uint32_t STALE_MS = 5000;  // sensor silent this long -> NaN
-      static float buf[WIN] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+      // 31-sample median window (~6s @ 200ms cadence). Cosmetic
+      // smoothing for mid-range jitter caused by chassis vibration
+      // shifting the blue-tack mount. Refill (which takes 30+ s
+      // anyway) catches up within a few seconds — a 16-of-31 majority
+      // is needed to flip the median, ~3 s of consistent new data.
+      static const uint8_t WIN = 31;
+      static const uint32_t STALE_MS = 5000;
+      static float buf[WIN];
+      static bool buf_initialised = false;
+      if (!buf_initialised) {
+        for (uint8_t i = 0; i < WIN; i++) buf[i] = NAN;
+        buf_initialised = true;
+      }
       static uint8_t idx = 0;
       static uint32_t last_valid_ms = 0;
       static bool ever_valid = false;
@@ -845,19 +886,48 @@ sensor:
         - lambda: |-
             float g = x * 1000.0f;
             id(current_weight_g) = g;
-            // Visibility: log when weight changes by >0.5g so we can see
-            // the scale is alive without flooding the log.
+            id(last_acaia_activity_ms) = millis();   // active = keep BLE alive
+
+            // Visibility log (>0.5g change), unchanged.
             static float last_logged = -999.0f;
             if (fabsf(g - last_logged) > 0.5f) {
               last_logged = g;
               ESP_LOGI("scale", "weight=%.1fg", g);
             }
-            // First-drop detection: weight crosses 0.5g while in PREINFUSION.
-            if (id(shot_state) == 1 && g > 0.5f && id(first_drop_ms) == 0) {
-              id(first_drop_ms) = millis();
-              id(shot_state) = 2;  // -> EXTRACTING
-              ESP_LOGI("shot", "first drop @ %ums after pump-on (%.2fg)",
-                       (uint32_t)(millis() - id(shot_start_ms)), g);
+
+            // ---- Scale-based shot detection ----
+            // Shot start: weight has risen to >1g AND is still rising
+            //             (last sample also delta > 0).
+            // Shot active: refresh last_change_ms whenever weight rises
+            //              by >0.1g.
+            // Shot end:   weight stable for >5s after start.
+            // Discard:    if final duration <8s (cup placement, not a shot).
+            uint32_t now = millis();
+            static float prev_weight = NAN;
+            float delta = std::isnan(prev_weight) ? 0.0f : (g - prev_weight);
+            prev_weight = g;
+
+            uint8_t st = id(shot_state);
+
+            // IDLE -> EXTRACTING: significant rising weight in a believable
+            // espresso range (not a 200g cup slap).
+            if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f) {
+              id(shot_state) = 2;                    // -> EXTRACTING
+              id(shot_start_ms) = now;
+              id(first_drop_ms) = now;               // weight already >1g
+              id(pump_off_ms) = now;                 // refreshed below
+              id(peak_flow_g_s) = 0.0f;
+              id(tank_pct_at_shot_start) = id(tank_pct).has_state()
+                ? id(tank_pct).state : NAN;
+              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%%)",
+                       g, id(tank_pct_at_shot_start));
+            }
+            // EXTRACTING: refresh "last activity" timestamp whenever
+            // weight rises significantly. We re-purpose pump_off_ms
+            // to mean "last weight-change time" — settling timer
+            // counts from this.
+            else if (st == 2 && delta > 0.1f) {
+              id(pump_off_ms) = now;
             }
             return x;
     flow:
