@@ -73,6 +73,10 @@ globals:
     type: bool
     initial_value: 'false'
     restore_value: false
+  - id: tank_pct_is_full
+    type: bool
+    initial_value: 'false'
+    restore_value: false
   # Touch state.
   - id: touch_start_ms
     type: uint32_t
@@ -260,6 +264,44 @@ number:
     restore_value: true
     mode: box
 
+  # Tank calibration — live-tunable distances at which the dial reads
+  # 0% (empty) and 100% (full).
+  # Empty should be the float-switch trip distance, NOT bottom-of-tank,
+  # so REFILL fires BEFORE the machine cuts out.
+  - platform: template
+    name: "Tank Empty (mm)"
+    id: tank_empty_runtime
+    unit_of_measurement: "mm"
+    min_value: 50
+    max_value: 300
+    step: 1
+    initial_value: 241          # legacy bottom-of-tank; raise to float-switch reading
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    name: "Tank Full (mm)"
+    id: tank_full_runtime
+    unit_of_measurement: "mm"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 30           # VL53L1X dead-zone boundary
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    name: "Full Display Threshold (%)"
+    id: full_display_threshold
+    unit_of_measurement: "%"
+    min_value: 50
+    max_value: 99
+    step: 1
+    initial_value: 85           # above this, dial shows "FULL" with full green ring
+    optimistic: true
+    restore_value: true
+    mode: box
+
 # Two I²C buses: internal (touch + IMU, unused) and external (sensor)
 i2c:
   - id: bus_internal
@@ -418,7 +460,7 @@ interval:
           }
       - lvgl.arc.update:
           id: water_arc
-          value: !lambda 'return (int) roundf(id(animated_pct));'
+          value: !lambda 'return id(tank_pct_is_full) ? 100 : (int) roundf(id(animated_pct));'
       - lvgl.label.update:
           id: pct_label
           text: !lambda |-
@@ -426,8 +468,9 @@ interval:
             static char buf[16];
             if (s == 0) {
               // Idle: water %
-              if (id(tank_pct_stale)) snprintf(buf, sizeof(buf), "--");
-              else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+              if (id(tank_pct_is_full))    snprintf(buf, sizeof(buf), "FULL");
+              else if (id(tank_pct_stale)) snprintf(buf, sizeof(buf), "--");
+              else                         snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
               // Done: final weight
               snprintf(buf, sizeof(buf), "%.0fg", id(current_weight_g));
@@ -454,7 +497,9 @@ interval:
             float shots = id(animated_shots);
             static char buf[32];
             if (st == 0) {
-              if (id(tank_pct_stale)) {
+              if (id(tank_pct_is_full)) {
+                snprintf(buf, sizeof(buf), "~%d shots", $shots_per_full_tank);
+              } else if (id(tank_pct_stale)) {
                 snprintf(buf, sizeof(buf), "no signal");
               } else {
                 bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
@@ -659,7 +704,7 @@ font:
   - file: "gfonts://Roboto@500"
     id: font_huge
     size: 64
-    glyphs: "0123456789%.:sg- "
+    glyphs: "0123456789%.:sg- FUL"
   # Subtitle (shots remaining, REFILL, weight). Full ASCII for flexibility.
   - file: "gfonts://Roboto@500"
     id: font_small
@@ -844,16 +889,37 @@ sensor:
       //
       // This kills both the false-100% spikes (dead-zone misinterp on
       // NaN) and the high-side outliers (median wins).
-      const float empty = $tank_empty_mm;
-      const float full  = $tank_full_mm;
+      // Piecewise calibration based on Richard's physical marks:
+      //   zero level (200mm below brim) -> sensor reads ~185mm -> 0%
+      //   +5cm                         -> sensor reads ~139mm -> 25%
+      //   +10cm                        -> sensor reads ~76mm  -> 50%
+      //   +15cm                        -> sensor reads ~14mm  -> 75%
+      //   brim                          -> sensor in dead zone -> 100%
+      // Sensor bias grows non-linearly as water approaches the lid
+      // (off-axis lid bounces dominate), hence interpolation rather
+      // than a simple two-point empty/full.
+      // Note: tank_empty_runtime / tank_full_runtime tunables are now
+      // ignored; calibration lives in this table.
+      // Centred-sensor calibration anchors:
+      //   sensor 211mm -> 0%
+      //   sensor 134mm -> 25%
+      //   sensor  80mm -> 50%
+      // Beyond 80mm (closer): linear extrapolation at the 134->80 slope
+      // (= 54mm per 25% = 2.16mm per 1%).
+      auto calibrated_pct = [](float d) -> float {
+        float pct;
+        if      (d >= 211.0f) pct = 0.0f;
+        else if (d >= 134.0f) pct =  0.0f + (211.0f - d) * 25.0f / (211.0f - 134.0f);
+        else if (d >=  80.0f) pct = 25.0f + (134.0f - d) * 25.0f / (134.0f -  80.0f);
+        else                  pct = 50.0f + ( 80.0f - d) * 25.0f / (134.0f -  80.0f);
+        if (pct > 100.0f) pct = 100.0f;
+        if (pct < 0.0f)   pct = 0.0f;
+        return pct;
+      };
 
-      // 31-sample median window (~6s @ 200ms cadence). Cosmetic
-      // smoothing for mid-range jitter caused by chassis vibration
-      // shifting the blue-tack mount. Refill (which takes 30+ s
-      // anyway) catches up within a few seconds — a 16-of-31 majority
-      // is needed to flip the median, ~3 s of consistent new data.
+      // 31-sample buffer. NaN entries are pushed too so the buffer
+      // self-clears when sensor goes silent (~6s).
       static const uint8_t WIN = 31;
-      static const uint32_t STALE_MS = 5000;
       static float buf[WIN];
       static bool buf_initialised = false;
       if (!buf_initialised) {
@@ -861,53 +927,31 @@ sensor:
         buf_initialised = true;
       }
       static uint8_t idx = 0;
-      static uint32_t last_valid_ms = 0;
-      static bool ever_valid = false;
 
       float dist_m = id(tank_distance).state;
-      if (!std::isnan(dist_m)) {
-        buf[idx] = dist_m * 1000.0f;
-        idx = (idx + 1) % WIN;
-        last_valid_ms = millis();
-        ever_valid = true;
-      }
+      buf[idx] = std::isnan(dist_m) ? NAN : dist_m * 1000.0f;
+      idx = (idx + 1) % WIN;
 
-      // If we've had data once but it's been silent for 5+ seconds, the
-      // sensor is genuinely lost (lid open, obstruction, hardware fail).
-      // Return NaN — the display layer will show "--" / "no signal".
-      if (ever_valid && (millis() - last_valid_ms) > STALE_MS) {
-        return NAN;
-      }
-
-      // Collect valid entries, sort, take median.
-      float vals[WIN];
-      uint8_t n = 0;
+      // Find MAX of valid entries — wobble produces shorter readings,
+      // never longer; the max is closest to physical truth.
+      float max_dist = -1.0f;
+      uint8_t valid_count = 0;
       for (uint8_t i = 0; i < WIN; i++) {
-        if (!std::isnan(buf[i])) vals[n++] = buf[i];
-      }
-
-      float dist_mm;
-      if (n == 0) {
-        // No valid samples ever — boot state, assume dead-zone (full).
-        dist_mm = full;
-      } else {
-        // Insertion sort.
-        for (uint8_t i = 1; i < n; i++) {
-          float v = vals[i]; int8_t j = i - 1;
-          while (j >= 0 && vals[j] > v) { vals[j+1] = vals[j]; j--; }
-          vals[j+1] = v;
+        if (!std::isnan(buf[i])) {
+          valid_count++;
+          if (buf[i] > max_dist) max_dist = buf[i];
         }
-        // 75th percentile, NOT median. Noise from sensor wobble always
-        // produces SHORTER distances (laser bounces off the lid instead
-        // of the water surface), never longer ones. Picking the upper
-        // quartile anchors us in the "real water surface" cluster
-        // regardless of how often the wobble shows up.
-        dist_mm = vals[(n * 3) / 4];
       }
 
-      if (dist_mm < full)  dist_mm = full;
-      if (dist_mm > empty) dist_mm = empty;
-      return 100.0f * (empty - dist_mm) / (empty - full);
+      // Compute pct. If buffer is all-NaN, treat as 100% (sensor in
+      // total dead zone) — this also triggers the FULL state below.
+      float pct = (valid_count == 0) ? 100.0f : calibrated_pct(max_dist);
+
+      // FULL state when pct exceeds the configurable threshold (default
+      // 85%). Display swaps to "FULL" text with the arc filled green
+      // all the way round. Same flag used for all-NaN dead zone.
+      id(tank_pct_is_full) = pct >= id(full_display_threshold).state;
+      return pct;
     # All LVGL updates are driven by the animation interval below — no
     # on_value here. The interval reads tank_pct.state directly.
 
