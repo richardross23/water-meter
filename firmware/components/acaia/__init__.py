@@ -17,12 +17,19 @@ AcaiaTareAction = acaia_ns.class_("AcaiaTareAction", automation.Action)
 AcaiaResetTimerAction = acaia_ns.class_("AcaiaResetTimerAction", automation.Action)
 AcaiaStartTimerAction = acaia_ns.class_("AcaiaStartTimerAction", automation.Action)
 AcaiaStopTimerAction = acaia_ns.class_("AcaiaStopTimerAction", automation.Action)
+AcaiaTareTrigger = acaia_ns.class_("AcaiaTareTrigger", automation.Trigger.template())
 
 CONF_ACAIA_ID = "acaia_id"
+CONF_ON_TARE = "on_tare"
 
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(Acaia),
+        cv.Optional(CONF_ON_TARE): automation.validate_automation(
+            {
+                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(AcaiaTareTrigger),
+            }
+        ),
     }
 ).extend(ble_client.BLE_CLIENT_SCHEMA)
 
@@ -44,3 +51,7 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await ble_client.register_ble_node(var, config)
+
+    for conf in config.get(CONF_ON_TARE, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [], conf)

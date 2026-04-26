@@ -54,6 +54,22 @@ namespace esphome {
         protected:
             Acaia *acaia_;
         };
+
+        // Trigger fired when the Acaia (Lunar 2021 etc.) reports a tare event,
+        // whether the user pressed the tare button or the scale auto-tared in
+        // brew mode. Both look identical at the BLE protocol layer.
+        class AcaiaTareTrigger : public Trigger<> {
+        public:
+            explicit AcaiaTareTrigger(Acaia *acaia) {
+                acaia->add_on_message_callback([this](AcaiaMessage msg) {
+                    if (msg.type == AcaiaMessageType::tare_start_stop_reset
+                        && msg.button == AcaiaButton::tare
+                        && msg.has_weight) {
+                        this->trigger();
+                    }
+                });
+            }
+        };
     }
 }
 

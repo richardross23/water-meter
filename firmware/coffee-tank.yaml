@@ -144,6 +144,21 @@ globals:
     type: float
     initial_value: '0.0f'
     restore_value: false
+  # Mirror of the latest scale_flow reading. Set by the flow filter and
+  # read by the weight filter for the per-sample MQTT JSON — avoids the
+  # circular dependency you'd otherwise get from reading scale_flow.state
+  # across sensors.
+  - id: latest_flow_g_s
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  # Frozen final weight from the last completed shot. Displayed during the
+  # DONE_DISPLAY window so the dial doesn't follow live scale weight (e.g.
+  # showing -210g after the user lifts the cup off a still-tared scale).
+  - id: final_shot_weight_g
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
   - id: tank_pct_at_shot_start
     type: float
     initial_value: '100.0f'
@@ -212,6 +227,7 @@ logger:
     sensor: INFO
     vl53l1x: INFO
 api:
+  reboot_timeout: 0s     # don't self-reboot when no API client is connected (we use MQTT for telemetry, HA isn't required)
 ota:
   - platform: esphome
 
@@ -358,6 +374,25 @@ ble_client:
 acaia:
   id: lunar
   ble_client_id: lunar_ble
+  # The Lunar's auto-tare policy: it tares when weight is stable, refuses to
+  # tare while weight is rising, and holds the final reading after a real
+  # shot for a brief "let user see" period. So a tare event arriving during
+  # our EXTRACTING state means the scale itself just declared the weight
+  # was stable — i.e. NOT a real shot. Abort cleanly so the dashboard's
+  # live state resets and history isn't polluted.
+  on_tare:
+    - lambda: |-
+        if (id(shot_state) == 2) {
+          ESP_LOGI("shot", "ABORT (Acaia tare event during EXTRACTING)");
+          char buf[160];
+          snprintf(buf, sizeof(buf),
+            "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"acaia_tare\"}",
+            (unsigned) id(shot_start_ms));
+          id(mqtt_client).publish("coffee/shot/end", buf);
+          id(shot_state) = 0;
+        } else {
+          ESP_LOGD("acaia", "tare event (state=%u)", id(shot_state));
+        }
 
 # CST816 capacitive touch chip on the internal I²C bus.
 # - Reset and interrupt pins are connected to the chip per the Waveshare schematic.
@@ -467,8 +502,10 @@ interval:
               if (id(tank_pct_is_full)) snprintf(buf, sizeof(buf), "FULL");
               else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
-              // Done: final weight as headline
-              snprintf(buf, sizeof(buf), "%.0fg", id(current_weight_g));
+              // Done: frozen final weight (don't follow live scale — the
+              // user often lifts the cup post-shot, sending the live
+              // reading negative until the Acaia eventually auto-tares).
+              snprintf(buf, sizeof(buf), "%.1fg", id(final_shot_weight_g));
             } else {
               // Live shot: weight is the headline (was elapsed seconds).
               // Seconds moves to the subtitle below.
@@ -581,7 +618,10 @@ interval:
           }
 
           uint32_t since = millis() - id(last_motion_ms);
-          bool want_on = (since < IDLE_MS);
+          // Display stays on while a shot is active or being shown (states 1-4).
+          // When a shot ends (DONE branch below) we also bump last_motion_ms
+          // so the 5-min idle countdown restarts from the end of the shot.
+          bool want_on = (since < IDLE_MS) || (id(shot_state) != 0);
 
           if (want_on != id(backlight_is_on)) {
             id(backlight_is_on) = want_on;
@@ -599,20 +639,19 @@ interval:
             // BLE follows last_acaia_activity_ms (below).
           }
 
-          // ---- BLE follows display-awake state ----
-          // Rule: BLE on when display is awake AND scale is around (connected
-          // or recently advertising). When display sleeps (5 min no motion),
-          // drop BLE regardless of scale state — that way a forgotten-on Lunar
-          // can auto-power-off rather than being held alive by us. When the
-          // scale is turned on while we're asleep, the on_ble_advertise hook
-          // wakes the display, which re-engages BLE on the next loop tick.
-          static const uint32_t BLE_IDLE_MS = 30000;
-          bool ble_connected = id(lunar_ble).connected();
-          bool scale_seen_recently =
-            (id(last_acaia_activity_ms) > 0) &&
-            ((millis() - id(last_acaia_activity_ms)) < BLE_IDLE_MS);
-          bool ble_should_be_on =
-            id(backlight_is_on) && (ble_connected || scale_seen_recently);
+          // ---- BLE always armed ----
+          // Rule: keep BLE client ready to connect at all times. An armed but
+          // unconnected BLE client costs the scale ZERO battery (no link to
+          // drain), so there's no reason to disable it based on display
+          // state. When the Lunar advertises, we connect within seconds —
+          // critical so a shot poured the instant the user walks up isn't
+          // missed because we were "waking up." Display sleep is now fully
+          // independent of BLE state.
+          //
+          // Earlier rule (BLE-follows-display) was too aggressive: it created
+          // a recovery window where the user would walk to the machine,
+          // pour, and hit nothing because BLE hadn't re-armed yet.
+          bool ble_should_be_on = true;
           if (ble_should_be_on != id(ble_currently_enabled)) {
             id(ble_currently_enabled) = ble_should_be_on;
             id(lunar_ble).set_enabled(ble_should_be_on);
@@ -672,10 +711,17 @@ interval:
             float peak    = id(peak_flow_g_s);
             float tankp   = id(tank_pct_at_shot_start);
 
-            if (duration < 8000) {
-              // Too short — cup placement, not a real shot.
-              ESP_LOGI("shot", "discarded (duration=%.1fs final=%.1fg)",
-                       duration / 1000.0f, final_g);
+            if (duration < 8000 || final_g < 5.0f) {
+              // Discard: too short (cup placement) OR final weight too low
+              // (tare/bump fluttering that fooled the start filter).
+              const char *why = (duration < 8000) ? "duration" : "low_weight";
+              ESP_LOGI("shot", "discarded reason=%s duration=%.1fs final=%.1fg",
+                       why, duration / 1000.0f, final_g);
+              char buf[160];
+              snprintf(buf, sizeof(buf),
+                "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"%s\"}",
+                (unsigned) id(shot_start_ms), why);
+              id(mqtt_client).publish("coffee/shot/end", buf);
               id(shot_state) = 0;
             } else {
               ESP_LOGI("shot",
@@ -684,6 +730,8 @@ interval:
               // Hold the DONE summary for 60s — gives the user time to
               // read it while sipping. Tap the screen to dismiss earlier.
               id(shot_end_display_until_ms) = now + 60000;
+              id(final_shot_weight_g) = final_g;   // freeze for DONE display
+              id(last_motion_ms) = now;            // restart 5-min idle from end of shot
               id(shot_state) = 4;       // DONE_DISPLAY
 
               // MQTT: emit shot/end summary for the dashboard.
@@ -1066,9 +1114,33 @@ sensor:
 
             uint8_t st = id(shot_state);
 
+            // Track CONSECUTIVE rising samples to filter out tare/bump pulses.
+            // Real espresso flow is sustained — every sample over 100ms shows
+            // a rise. A bump returns to baseline next sample (delta goes
+            // negative or near-zero), resetting the counter.
+            static uint8_t consec_rises = 0;
+            if (delta > 0.1f && delta < 5.0f) consec_rises++;
+            else                              consec_rises = 0;
+
+            // Tare or cup-removal detection during a live shot: any single
+            // sample dropping more than 5g means the cup was disturbed.
+            // Abort cleanly so the dashboard's live state can reset.
+            if (st == 2 && delta < -5.0f) {
+              ESP_LOGI("shot", "ABORT (tare/removal, delta=%.1fg)", delta);
+              char buf[160];
+              snprintf(buf, sizeof(buf),
+                "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"tare\"}",
+                (unsigned) id(shot_start_ms));
+              id(mqtt_client).publish("coffee/shot/end", buf);
+              id(shot_state) = 0;
+              consec_rises = 0;
+              return x;
+            }
+
             // IDLE -> EXTRACTING: significant rising weight in a believable
-            // espresso range (not a 200g cup slap).
-            if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f) {
+            // espresso range, sustained for at least 3 consecutive samples
+            // (~300ms) — kills bump/tare false positives.
+            if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f && consec_rises >= 3) {
               id(shot_state) = 2;                    // -> EXTRACTING
               id(shot_start_ms) = now;
               id(first_drop_ms) = now;               // weight already >1g
@@ -1103,6 +1175,20 @@ sensor:
             else if (st == 2 && delta > 0.1f) {
               id(pump_off_ms) = now;
             }
+
+            // MQTT: per-sample shot record at the Acaia's notification rate
+            // (~10 Hz on the Lunar). Drives the live dashboard graph.
+            uint8_t st_now = id(shot_state);
+            if (st_now == 2 || st_now == 3) {
+              float flow = id(latest_flow_g_s);
+              char sample_buf[128];
+              snprintf(sample_buf, sizeof(sample_buf),
+                "{\"shot_id\":\"%u\",\"t_ms\":%u,\"weight_g\":%.2f,\"flow_g_s\":%.2f}",
+                (unsigned) id(shot_start_ms),
+                (unsigned)(now - id(shot_start_ms)),
+                g, flow);
+              id(mqtt_client).publish("coffee/shot/sample", sample_buf);
+            }
             return x;
     flow:
       id: scale_flow
@@ -1110,6 +1196,8 @@ sensor:
       state_topic: coffee/scale/flow
       filters:
         - lambda: |-
+            // Mirror latest flow for the weight filter's MQTT publish.
+            id(latest_flow_g_s) = std::isnan(x) ? 0.0f : x;
             // Track peak flow during a live shot.
             if (!std::isnan(x) &&
                 (id(shot_state) == 2 || id(shot_state) == 3) &&
