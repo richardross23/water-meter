@@ -59,7 +59,16 @@ namespace esphome {
 
             float calculateAvgFlow()
             {
-                //ESP_LOGD(TAG, "Clearing flows");
+                // Walk weight history pairwise (3 samples apart), compute g/s
+                // for each pair, average. The 3-apart spacing smooths over
+                // single-sample jitter while still being responsive (~300ms
+                // at the Lunar's ~10 Hz rate).
+                //
+                // Original bug: the timing window was 0.25 <= dt < 0.35
+                // which assumed *exactly* 10 Hz. The Lunar 2021 fluctuates
+                // 8-12 Hz, so most pairs fell outside the window, flows
+                // came up empty, and the published flow stayed at 0. We
+                // now accept any pair with 100ms-1s spacing.
                 flows.clear();
                 int64_t now = esp_timer_get_time();
 
@@ -68,14 +77,16 @@ namespace esphome {
                     auto curr = weightHistory.at(i);
 
                     if ((now - prev.timestamp) > 5000000) {
-                        continue;
+                        continue;  // older than 5s, ignore
                     }
 
                     float timeDiffS = ((float) (curr.timestamp - prev.timestamp)) / 1000000;
                     float weightDiff = curr.weight - prev.weight;
 
-                    if (fabs(weightDiff) < 20 && timeDiffS >= 0.25 && timeDiffS < 0.35) {
-                        //ESP_LOGD(TAG, "Pushing flow: %.1f, WD: %.2f, TD: %.3f", weightDiff / timeDiffS, weightDiff, timeDiffS);
+                    // Reject pairs that are too close (noise) or too far apart
+                    // (probably a connection blip), or have implausible weight
+                    // jumps (e.g. tare events).
+                    if (timeDiffS >= 0.1f && timeDiffS <= 1.0f && fabs(weightDiff) < 20) {
                         flows.push_back(weightDiff / timeDiffS);
                     }
                 }
