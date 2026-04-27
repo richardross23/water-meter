@@ -42,7 +42,7 @@ Reading left to right (pin 1 → pin 12) on the cable shipped with this board:
 
 Sanity check: the schematic has GND on pins 1 and 5, and the cable has black on positions 1 and 5; the schematic has power on pins 2 and 6, and the cable has red on positions 2 and 6. Pattern matches → pin 1 is definitely on the left.
 
-## Splice plan (Phase 4 + Phase 6)
+## Splice plan
 
 **Keep four wires** (the bold rows above):
 

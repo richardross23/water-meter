@@ -1,45 +1,29 @@
 substitutions:
   devicename: coffee-tank
   friendname: Coffee Tank
-  # PHASE 2 PLACEHOLDER — these GPIOs are temporary for compile-test only.
-  # Richard will re-identify the actual SH1.0 wires with a multimeter and
-  # update both values. Avoid GPIO5/6/7/13 (touch + internal I²C bus).
+  # External I²C bus (VL53L1X laser ToF). Avoid GPIO5/6/7/13 (CST816 touch + internal bus).
   sda_pin: GPIO15
   scl_pin: GPIO16
-  # Calibrated 2026-04-25 with sensor blue-tacked to underside of water hatch.
-  # Empty: bottomed-out tank reads 241mm (stable across multiple samples).
-  # Full: TBD — needs measurement once the tank is filled to normal level.
-  tank_empty_mm: "241"
-  tank_full_mm: "30"
-  # Richard's tank: 2.8L. 40g espresso output per double, allow ~50g water
-  # consumed per shot accounting for puck retention. Closer to 56–70 shots
-  # depending on dose; we'll display 70 since brim-fill is the workflow.
+  # Estimated full-tank shot count. Tank size dependent — Synchronika is 2.8L.
   shots_per_full_tank: "70"
-  # Acaia Lunar BLE MAC address — fill in once known. Until then, the
-  # ble_client will scan but never connect. To find the MAC, power on the
-  # Lunar and watch the device logs for a line like
-  #   [ble_adv] Found device 11:22:33:AA:BB:CC RSSI=-50 ... name='LUNAR'
-  acaia_mac: "60:8A:10:38:5A:77"   # Richard's Lunar (LUNAR-385A77)
+  # Acaia Lunar 2021 MAC address. To find: power on the scale and watch
+  # logs for `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`.
+  acaia_mac: "60:8A:10:38:5A:77"
 
 esphome:
   name: $devicename
   friendly_name: $friendname
-  # Required by the dala318/esphome-qmi8658 component (SensorLib backend).
-  # build_cache_dir keeps compiled framework objects across runs — typical
-  # incremental build drops from ~40 s to ~5 s after the first warm cache.
   platformio_options:
-    board_build.flash_mode: dio
-    build_cache_dir: ${HOME}/.pio_cache_water_meter
+    board_build.flash_mode: dio   # required by the SensorLib QMI8658 backend
   on_boot:
-    # Treat boot as a motion event so the screen stays on for the first
-    # idle window. Without this, last_motion_ms is 0 and the screen-off
-    # logic could fire immediately after boot.
     priority: -100
     then:
+      # Stamp boot time as motion so the screen stays on for the first idle window.
       - lambda: 'id(last_motion_ms) = millis();'
 
-# Persistent state for the IMU/backlight loop.
+# Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
+  # Display / motion
   - id: last_motion_ms
     type: uint32_t
     initial_value: '0'
@@ -48,8 +32,12 @@ globals:
     type: bool
     initial_value: 'true'
     restore_value: false
-  # Eased mirrors of tank_pct / shots_remaining for smooth dial animation.
-  # Updated by the 50ms animation interval below.
+  - id: user_brightness_dim
+    type: bool
+    initial_value: 'false'
+    restore_value: true     # persist dim choice across reboots
+
+  # Eased mirrors for smooth dial animation
   - id: animated_pct
     type: float
     initial_value: '100.0f'
@@ -58,13 +46,12 @@ globals:
     type: float
     initial_value: '70.0f'
     restore_value: false
-  # Set true by the animation interval when tank_pct.state is NaN (sensor
-  # has been silent for >5s). Display switches to "--" / "no signal".
   - id: tank_pct_is_full
     type: bool
     initial_value: 'false'
     restore_value: false
-  # Touch state.
+
+  # Touchscreen gesture state
   - id: touch_start_ms
     type: uint32_t
     initial_value: '0'
@@ -73,44 +60,26 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  - id: user_brightness_dim
-    type: bool
-    initial_value: 'false'
-    restore_value: true       # remember dim choice across reboots
   - id: refill_snoozed_until
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  # Set when the long-press timer fires; cleared on next release. Tells
-  # the on_release handler to skip tap/double-tap logic.
   - id: long_press_handled
     type: bool
     initial_value: 'false'
     restore_value: false
 
-  # ---- Shot state machine ----
-  # 0 = IDLE (water dial)
-  # 1 = PREINFUSION (pump on, no flow yet)
-  # 2 = EXTRACTING (weight rising)
-  # 3 = SETTLING (pump off, capturing last drips for ~5s)
-  # 4 = DONE_DISPLAY (transient: hold final stats on screen ~3s)
+  # Shot state machine — 0 = IDLE, 2 = EXTRACTING, 4 = DONE_DISPLAY
   - id: shot_state
     type: uint8_t
     initial_value: '0'
     restore_value: false
-  # Timestamps in millis().
   - id: shot_start_ms
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  - id: first_drop_ms
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
-  - id: pump_on_ms
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
+  # Repurposed mid-shot as "last significant weight rise time" — the
+  # scale-driven settling timer counts from this.
   - id: pump_off_ms
     type: uint32_t
     initial_value: '0'
@@ -119,7 +88,6 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  # Latest values captured for the current shot.
   - id: current_weight_g
     type: float
     initial_value: '0.0f'
@@ -128,17 +96,15 @@ globals:
     type: float
     initial_value: '0.0f'
     restore_value: false
-  # Mirror of the latest scale_flow reading. Set by the flow filter and
-  # read by the weight filter for the per-sample MQTT JSON — avoids the
-  # circular dependency you'd otherwise get from reading scale_flow.state
-  # across sensors.
+  # Mirror of the latest flow reading. Read by the weight filter to avoid
+  # the cross-sensor circular dependency that arises from referencing
+  # scale_flow.state directly.
   - id: latest_flow_g_s
     type: float
     initial_value: '0.0f'
     restore_value: false
-  # Frozen final weight from the last completed shot. Displayed during the
-  # DONE_DISPLAY window so the dial doesn't follow live scale weight (e.g.
-  # showing -210g after the user lifts the cup off a still-tared scale).
+  # Frozen final weight; displayed during the DONE window so cup removal
+  # doesn't drag the dial into negative grams.
   - id: final_shot_weight_g
     type: float
     initial_value: '0.0f'
@@ -147,9 +113,8 @@ globals:
     type: float
     initial_value: '100.0f'
     restore_value: false
-  # Last time we heard from the Acaia (advertisement OR weight
-  # notification). BLE client is disabled when this gets stale, so
-  # the scale can auto-power-off without us holding it open.
+
+  # BLE / scale presence
   - id: last_acaia_activity_ms
     type: uint32_t
     initial_value: '0'
@@ -159,9 +124,8 @@ globals:
     initial_value: 'true'
     restore_value: false
 
-# Long-press timer. Started on every on_touch; stopped on on_release.
-# If it survives 1500ms (i.e. user still holding) it fires the long-press
-# action and sets long_press_handled.
+# Long-press timer. Armed on touch-down, cancelled on lift before 1.5 s.
+# If it survives the delay, the user is still holding → fire the action.
 script:
   - id: long_press_timer
     mode: restart
@@ -189,41 +153,32 @@ esp32:
   framework:
     type: arduino
 
-# ESP32-S3R2 has 2 MB Quad PSRAM. LVGL + the IMU + WiFi+API tip the
-# board over the edge on bare SRAM (we saw a hang after a few minutes
-# in Pass 2 v1). Enabling PSRAM gives LVGL its frame buffer and frees
-# SRAM for everything else.
+# ESP32-S3R2 has 2 MB Quad PSRAM — required: LVGL + WiFi + API + BLE
+# don't fit in bare SRAM. PSRAM houses the LVGL frame buffer.
 psram:
   mode: quad
   speed: 80MHz
 
 logger:
-  # Waveshare ESP32-S3-Touch-LCD-1.28-B routes USB-C through CH343P to UART0
-  # (GPIO43/44). ESPHome's default for esp32_s3_arduino is USB_CDC (native
-  # USB peripheral on GPIO19/20) which goes nowhere on this board, so we
-  # have to be explicit.
+  # The Waveshare board routes USB-C through CH343P → UART0; the ESPHome
+  # default of USB_CDC goes nowhere on this hardware.
   hardware_uart: UART0
   baud_rate: 115200
-  level: INFO        # global default; lets through our own ESP_LOGI ("backlight", "pump", "scale", "shot")
-                     # but mutes the m5k10 vl53l1x_sensor DEBUG firehose (per-tag filter doesn't reach external components)
-  logs:
-    qmi8658: INFO
-    sensor: INFO
-    vl53l1x: INFO
+  level: INFO   # mutes the vl53l1x_sensor DEBUG firehose
 api:
-  reboot_timeout: 0s     # don't self-reboot when no API client is connected (we use MQTT for telemetry, HA isn't required)
+  reboot_timeout: 0s   # don't self-reboot without an API client; we use MQTT
 ota:
   - platform: esphome
 
-# MQTT — real-time shot telemetry to the home-server broker. Connection
-# failures are silent retry; the device runs fully without a broker.
+# MQTT — real-time shot telemetry to a Mosquitto broker on the LAN.
+# Reconnect is silent retry; the device runs fully without a broker.
 mqtt:
   id: mqtt_client
   broker: !secret mqtt_broker
   port: 1883
   client_id: coffee-tank
-  discovery: false                 # HA uses native API, not MQTT discovery
-  topic_prefix: coffee/device      # auto-published sensor states land here
+  discovery: false               # HA uses the native API, not MQTT discovery
+  topic_prefix: coffee/device
   birth_message:
     topic: coffee/device/state
     payload: online
@@ -233,6 +188,7 @@ mqtt:
     payload: offline
     retain: true
   on_connect:
+    # Fresh subscriber should see current tank % immediately.
     - mqtt.publish:
         topic: coffee/water/pct
         retain: true
@@ -241,8 +197,6 @@ mqtt:
           snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
           return buf;
 
-# Built-in web UI on http://coffee-tank.local/ — live sensor states,
-# tunable controls, instant reads.
 web_server:
   port: 80
   version: 3
@@ -250,11 +204,8 @@ web_server:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  # ap:/captive_portal removed to save flash. If WiFi creds change,
-  # reflash via USB-C with secrets.yaml updated.
 
-# Live-tunable thresholds. Adjust from the web UI at
-# http://coffee-tank.local/ without re-flashing.
+# Live-tunable thresholds (web UI: http://coffee-tank.local/).
 number:
   - platform: template
     name: "Full Display Threshold (%)"
@@ -263,18 +214,18 @@ number:
     min_value: 50
     max_value: 99
     step: 1
-    initial_value: 85           # above this, dial shows "FULL" with full green ring
+    initial_value: 85   # above this, dial shows FULL with the full green ring
     optimistic: true
     restore_value: true
     mode: box
 
-# Two I²C buses: internal (touch + IMU, unused) and external (sensor)
 i2c:
+  # Internal: CST816 touch (0x15) + QMI8658 IMU (0x6B). On-PCB, fixed pins.
   - id: bus_internal
     sda: GPIO6
     scl: GPIO7
     scan: false
-
+  # External: VL53L1X laser ToF (0x29) via the SH1.0 cable.
   - id: bus_external
     sda: $sda_pin
     scl: $scl_pin
@@ -286,50 +237,34 @@ spi:
   miso_pin: GPIO12
   clk_pin: GPIO10
 
-# Bluetooth Low Energy. ESP32-S3 has BLE (no BLE Classic).
-# Active scanning so the Lunar's name is included in advertisements
-# (helps Richard identify its MAC the first time around).
 esp32_ble_tracker:
   scan_parameters:
     interval: 1100ms
     window: 300ms
     active: true
-  # Wake-on-Acaia: when the Lunar starts advertising (i.e. user just
-  # turned it on), stamp last_motion_ms so the IMU loop wakes the
-  # backlight and re-enables the BLE client on its next 250ms cycle.
-  # The tracker keeps scanning regardless of ble_client state, so this
-  # works even with BLE client disabled.
   on_ble_advertise:
     then:
+      # Wake the screen the moment we hear the Acaia start advertising.
       - lambda: |-
           std::string name = x.get_name();
           if (name.empty()) return;
           if (name.find("LUNAR") != std::string::npos ||
               name.find("PROCH") != std::string::npos) {
-            // Acaia is on. Wake screen + register as activity so the
-            // BLE client stays enabled.
             id(last_motion_ms) = millis();
             id(last_acaia_activity_ms) = millis();
           }
 
-# BLE central client for the Acaia Lunar. Until acaia_mac substitution is
-# set to a real address, this scans and never connects (no harm done).
 ble_client:
   - id: lunar_ble
     mac_address: "${acaia_mac}"
 
-# Acaia component — bridges the BLE notifications into ESPHome sensors.
-# Vendored from open-lcc/esphome-acaia-component (last update May 2025);
-# tested against Lunar 2021 / AL008 firmware.
+# Vendored from open-lcc/esphome-acaia-component, with local patches:
+# Lunar 2021 protocol (Pyxis) + on_tare trigger.
 acaia:
   id: lunar
   ble_client_id: lunar_ble
-  # The Lunar's auto-tare policy: it tares when weight is stable, refuses to
-  # tare while weight is rising, and holds the final reading after a real
-  # shot for a brief "let user see" period. So a tare event arriving during
-  # our EXTRACTING state means the scale itself just declared the weight
-  # was stable — i.e. NOT a real shot. Abort cleanly so the dashboard's
-  # live state resets and history isn't polluted.
+  # Auto-tare mid-EXTRACTING means the Lunar itself decided the weight
+  # was stable — i.e. it's NOT a real shot. Abort cleanly.
   on_tare:
     - lambda: |-
         if (id(shot_state) == 2) {
@@ -344,10 +279,8 @@ acaia:
           ESP_LOGD("acaia", "tare event (state=%u)", id(shot_state));
         }
 
-# CST816 capacitive touch chip on the internal I²C bus.
-# - Reset and interrupt pins are connected to the chip per the Waveshare schematic.
-# - We compute tap / double-tap / long-press from touch durations in the
-#   on_touch / on_release handlers; the chip itself reports raw events only.
+# Tap / double-tap / long-press are computed from touch durations in the
+# on_touch / on_release handlers — the CST816 only reports raw events.
 touchscreen:
   - platform: cst816
     id: touch
@@ -361,9 +294,7 @@ touchscreen:
             id(last_motion_ms) = millis();
             id(touch_start_ms) = millis();
             ESP_LOGI("touch", "down (shot_state=%u)", id(shot_state));
-
-            // Tap-to-dismiss DONE summary fires on touch-down so the gesture
-            // is responsive regardless of release timing or long-press race.
+            // Touch-down dismisses the DONE summary immediately.
             if (id(shot_state) == 4) {
               id(shot_state) = 0;
               ESP_LOGI("touch", "DONE dismissed");
@@ -403,7 +334,7 @@ touchscreen:
 
 output:
   - platform: ledc
-    pin: GPIO2  # backlight (hardwired on Waveshare PCB). Not a strapping pin on ESP32-S3, despite the brief's gotcha #2.
+    pin: GPIO2   # backlight (hardwired)
     id: backlight_pwm
 
 light:
@@ -412,13 +343,12 @@ light:
     name: "Display Backlight"
     id: back_light
     restore_mode: ALWAYS_ON
-    default_transition_length: 0s   # we drive transitions ourselves
+    default_transition_length: 0s
 
-# Wake-on-Motion interrupt from the QMI8658.
-# Chip self-monitors at low-power 128Hz internally; raises this line
-# whenever accel delta exceeds the configured threshold (50mg by default).
-# Both edges count as "motion happened" — the line idles high, drops on
-# motion, then returns high after the blanking time.
+# Wake-on-Motion line from the QMI8658 (chip's INT1 → ESP GPIO4). The chip
+# self-monitors accel in silicon and only raises this line on motion above
+# the configured threshold. Idles high, drops on motion, returns high
+# after the blanking window.
 binary_sensor:
   - platform: gpio
     pin:
@@ -430,31 +360,19 @@ binary_sensor:
     id: qmi8658_motion
     on_state:
       - lambda: |-
-          // Either edge from the WoM line means motion just fired.
-          // Bump the idle timer so the display wakes / stays awake.
+          // Either edge counts — bump the idle timer to wake the display.
           id(last_motion_ms) = millis();
           ESP_LOGI("motion", "WoM edge (state=%d)", x);
 
-# State-machine + backlight loop.
-#
-# Algorithm: every 200ms read the accel magnitude, compare to the previous
-# sample, low-pass the absolute delta with an EMA (alpha=0.2 → ~1s settling).
-# When the smoothed score exceeds THRESHOLD, stamp `last_motion_ms`. A
-# secondary check fades the backlight on/off on transition based on whether
-# `last_motion_ms` is within the IDLE_MS window.
 interval:
-  # 50ms (20 fps) animation tick: eases the displayed values toward the
-  # sensor states and pushes them into the LVGL widgets every frame.
-  # Easing factor 0.30 → ~95% of the way to a new target in ~250ms.
+  # 20 Hz animation tick — eases displayed values toward the sensor states.
   - interval: 50ms
     then:
       - lambda: |-
+          // Easing factor 0.10 ≈ 1 s settling — smooth dial against
+          // sensor jitter and the 31-sample input filter.
           float target_p = id(tank_pct).state;
           float target_s = id(shots_remaining).state;
-          // Slow easing (0.10) — ~1s visual settling. Combined with the
-          // 31-sample median input filter, the dial responds smoothly
-          // to genuine level changes (refills) and ignores brief
-          // disturbances from footsteps/door-slams.
           if (!std::isnan(target_p)) {
             id(animated_pct) += (target_p - id(animated_pct)) * 0.10f;
           }
@@ -473,13 +391,11 @@ interval:
               if (id(tank_pct_is_full)) snprintf(buf, sizeof(buf), "FULL");
               else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
-              // Done: frozen final weight (don't follow live scale — the
-              // user often lifts the cup post-shot, sending the live
-              // reading negative until the Acaia eventually auto-tares).
+              // Frozen — live scale can go negative if the cup is lifted
+              // before the Lunar's post-shot auto-tare fires.
               snprintf(buf, sizeof(buf), "%.1fg", id(final_shot_weight_g));
             } else {
-              // Live shot: weight is the headline (was elapsed seconds).
-              // Seconds moves to the subtitle below.
+              // Live shot: grams is the headline, seconds is the subtitle.
               snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
             }
             return buf;
@@ -510,12 +426,11 @@ interval:
             } else if (st == 1) {
               snprintf(buf, sizeof(buf), "preinfusion");
             } else if (st == 2 || st == 3) {
-              // Live shot: subtitle is the elapsed time (grams are headline).
               float elapsed = (millis() - id(shot_start_ms)) / 1000.0f;
               snprintf(buf, sizeof(buf), "%.1fs", elapsed);
             } else { // 4 = DONE
-              float pump_s = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
-              snprintf(buf, sizeof(buf), "%.1fs", pump_s);
+              float duration = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
+              snprintf(buf, sizeof(buf), "%.1fs", duration);
             }
             return buf;
       - lvgl.label.update:
@@ -533,25 +448,21 @@ interval:
       - lvgl.widget.update:
           id: scale_indicator
           hidden: !lambda |-
-            // Show the dot when we've heard from the Acaia within the
-            // last 5 seconds. last_acaia_activity_ms is stamped on every
-            // BLE adv from the scale and on every weight notification.
+            // Visible only when the Acaia is actively pushing data (≤ 5 s).
             uint32_t last = id(last_acaia_activity_ms);
             if (last == 0) return true;
             return (millis() - last) > 5000;
 
-  # State-machine + backlight loop @ 5 Hz. Runs the things that aren't
-  # event-driven: shot finalize timer, DONE-display timer, BLE arming,
-  # backlight idle-off. Vibration-based wake is now event-driven via the
-  # qmi8658_motion binary_sensor below — no more polling on bus_internal.
+  # 5 Hz house-keeping: shot-finalise timer, DONE-display timer, backlight
+  # idle-off, BLE arming. (Wake-on-motion is event-driven via the
+  # qmi8658_motion binary_sensor.)
   - interval: 200ms
     then:
       - lambda: |-
-          const uint32_t IDLE_MS = 5UL*60*1000;  // 5 minutes
+          const uint32_t IDLE_MS = 5UL*60*1000;
           uint32_t since = millis() - id(last_motion_ms);
-          // Display stays on while a shot is active or being shown (states 1-4).
-          // When a shot ends (DONE branch below) we also bump last_motion_ms
-          // so the 5-min idle countdown restarts from the end of the shot.
+          // Display stays on during any shot, and the idle countdown
+          // restarts from the end of a shot (see DONE branch below).
           bool want_on = (since < IDLE_MS) || (id(shot_state) != 0);
 
           if (want_on != id(backlight_is_on)) {
@@ -566,8 +477,8 @@ interval:
             call.perform();
           }
 
-          // BLE always armed — scale costs zero battery while we're not
-          // actually paired, so no reason to ever turn this off.
+          // BLE always armed: an unpaired client costs the scale zero
+          // battery, so there's no reason to turn it off.
           bool ble_should_be_on = true;
           if (ble_should_be_on != id(ble_currently_enabled)) {
             id(ble_currently_enabled) = ble_should_be_on;
@@ -576,10 +487,8 @@ interval:
                      ble_should_be_on ? "enabled" : "disabled");
           }
 
-          // ---- Scale-driven shot-end timer ----
-          // pump_off_ms is repurposed by the scale filter as
-          // "last_significant_weight_rise_ms". If weight has been
-          // stable for 5s, finalise the shot.
+          // Scale-driven shot finalise: 5 s of no significant weight rise
+          // (pump_off_ms is repurposed as "last weight rise time").
           if (id(shot_state) == 2 && (millis() - id(pump_off_ms)) > 5000) {
             uint32_t now = millis();
             uint32_t duration = id(pump_off_ms) - id(shot_start_ms);
@@ -588,8 +497,8 @@ interval:
             float tankp   = id(tank_pct_at_shot_start);
 
             if (duration < 8000 || final_g < 5.0f) {
-              // Discard: too short (cup placement) OR final weight too low
-              // (tare/bump fluttering that fooled the start filter).
+              // Discard: too brief (cup placement) or too light (a bump
+              // sequence that slipped past the start filter).
               const char *why = (duration < 8000) ? "duration" : "low_weight";
               ESP_LOGI("shot", "discarded reason=%s duration=%.1fs final=%.1fg",
                        why, duration / 1000.0f, final_g);
@@ -603,14 +512,13 @@ interval:
               ESP_LOGI("shot",
                        "DONE | duration=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
                        duration / 1000.0f, final_g, peak, tankp);
-              // Hold the DONE summary for 60s — gives the user time to
-              // read it while sipping. Tap the screen to dismiss earlier.
+              // Hold the DONE summary for 60 s; tap to dismiss earlier.
               id(shot_end_display_until_ms) = now + 60000;
-              id(final_shot_weight_g) = final_g;   // freeze for DONE display
-              id(last_motion_ms) = now;            // restart 5-min idle from end of shot
-              id(shot_state) = 4;       // DONE_DISPLAY
+              id(final_shot_weight_g) = final_g;
+              id(last_motion_ms) = now;   // restart idle countdown from end of shot
+              id(shot_state) = 4;
 
-              // MQTT: emit shot/end summary for the dashboard.
+              // MQTT: shot summary for the dashboard.
               char mqtt_buf[256];
               snprintf(mqtt_buf, sizeof(mqtt_buf),
                 "{\"shot_id\":\"%u\",\"duration_s\":%.1f,\"final_weight_g\":%.1f,"
@@ -622,13 +530,11 @@ interval:
             }
           }
 
-          // Done-display timer expires -> back to IDLE.
+          // DONE timer expires → back to IDLE.
           if (id(shot_state) == 4 && millis() > id(shot_end_display_until_ms)) {
             id(shot_state) = 0;
           }
 
-# Watch-face palette. Hex literals are easiest to use inline in LVGL configs;
-# named entries here only for the few we want to reference repeatedly.
 color:
   - id: col_bg
     hex: "000000"
@@ -648,14 +554,11 @@ color:
     hex: "F44336"
 
 font:
-  # Big centre digit. Glyphs include digits, %, decimal point, colon (for shot
-  # timer "12.3" and Acaia weight "36.0g" later), and 's' (for "12.3s").
+  # Glyph sets are trimmed to what's actually rendered (saves flash).
   - file: "gfonts://Roboto@500"
     id: font_huge
     size: 64
     glyphs: "0123456789%.:sg- FUL"
-  # Subtitle. Trimmed to characters actually used:
-  #   "preinfusion" "REFILL" "FULL" "~70 shots" "12.3s" "36.5g" "12.3s 36.5g"
   - file: "gfonts://Roboto@500"
     id: font_small
     size: 22
@@ -673,8 +576,7 @@ display:
       width: 240
     rotation: 0
     color_order: BGR
-    # LVGL drives the buffer; don't auto-clear.
-    auto_clear_enabled: false
+    auto_clear_enabled: false   # LVGL owns the buffer
     update_interval: never
 
 lvgl:
@@ -688,9 +590,7 @@ lvgl:
       bg_color: col_bg
       bg_opa: COVER
       widgets:
-        # Outer ring — water level. Apple-watch-style:
-        # - thin (12 px) arc, full 360°, starting at 12 o'clock (top)
-        # - dim track behind, band-coloured indicator on top, no knob
+        # Apple-watch-style ring: 12 px wide, full 360°, starts at 12 o'clock.
         - arc:
             id: water_arc
             x: 0
@@ -705,23 +605,20 @@ lvgl:
             value: 100
             min_value: 0
             max_value: 100
-            # Full 360° ring. 0°=3 o'clock in LVGL; rotation rolls the
-            # start so the indicator begins at 12 o'clock and grows clockwise.
+            # 0°=3 o'clock in LVGL; rotation rolls the start to 12 o'clock.
             start_angle: 0
             end_angle: 360
             rotation: 270
             indicator:
               arc_width: 12
-              arc_color: col_green   # updated dynamically by sensor on_value
+              arc_color: col_green   # updated by the colour-band lambda
               arc_rounded: true
             knob:
               bg_opa: TRANSP
               border_opa: TRANSP
               pad_all: 0
-        # Scale-connected dot. Bluetooth-blue indicator above the % digit.
-        # Visible when Acaia weight notifications are flowing (≤ 5 s old).
-        # Implementation note: a dot, not a glyph, to avoid pulling in a
-        # symbol font right now. Easy to swap for a scale icon later.
+        # Scale-connected dot. Bluetooth-blue, above the % digit. Visible
+        # when Acaia weight notifications are flowing (≤ 5 s old).
         - obj:
             id: scale_indicator
             align: CENTER
@@ -734,7 +631,7 @@ lvgl:
             border_opa: TRANSP
             pad_all: 0
             hidden: true
-        # Big centred percentage / shot timer.
+        # Headline number: tank %, live shot grams, or final grams.
         - label:
             id: pct_label
             align: CENTER
@@ -742,7 +639,7 @@ lvgl:
             text: "--"
             text_font: font_huge
             text_color: col_text
-        # Subtitle: "~40 shots" / "REFILL" / future shot weight.
+        # Subtitle: "~70 shots" / "REFILL" / live elapsed seconds.
         - label:
             id: subtitle_label
             align: CENTER
@@ -751,11 +648,7 @@ lvgl:
             text_font: font_small
             text_color: col_subtle
 
-# External components:
-# - VL53L1X distance sensor (m5k10 fork)
-# - QMI8658 6-axis IMU: vendored locally (see firmware/components/qmi8658)
-# - Acaia Lunar BLE client: vendored locally (see firmware/components/acaia)
-#   from open-lcc/esphome-acaia-component
+# Vendored components live in firmware/components/.
 external_components:
   - source: github://m5k10/vl53l1x_sensor
     refresh: 1d
@@ -764,14 +657,13 @@ external_components:
       path: components
     components: [qmi8658, acaia]
 
-# Last reset reason — published once at boot, visible in the web UI and
-# via the API. Saves us scraping serial logs to find out why it rebooted.
+# Reset reason exposed in the web UI / MQTT — saves scraping serial logs.
 text_sensor:
   - platform: template
     name: "Last Reset Reason"
     id: last_reset_reason
     icon: "mdi:restart-alert"
-    update_interval: 60s   # value never changes post-boot, but a slow heartbeat keeps the web UI populated
+    update_interval: 60s
     lambda: |-
       esp_reset_reason_t r = esp_reset_reason();
       switch (r) {
@@ -789,45 +681,34 @@ text_sensor:
       }
 
 sensor:
-  # 6-axis IMU on the internal I²C bus — Wake-on-Motion mode only.
-  # Chip configures itself once at boot, then watches the accelerometer
-  # in silicon at low power. INT1 (wired to GPIO4) raises whenever motion
-  # exceeds threshold. Zero I²C traffic during steady-state — eliminates
-  # the bus contention with the touchscreen that caused our previous
-  # task-watchdog and panic-abort reboots.
+  # 6-axis IMU in Wake-on-Motion mode. Chip self-monitors accel in silicon;
+  # raises INT1 (→ GPIO4) on motion above threshold. Zero I²C traffic
+  # during steady-state. The qmi8658_motion binary_sensor reads the line.
   - platform: qmi8658
     i2c_id: bus_internal
     address: 0x6B
-    update_interval: never        # WoM mode: no polling
+    update_interval: never
     acceleration_range: 4G
-    # Note: don't set interrupt_pin_1 here — the GPIO is managed by the
-    # binary_sensor below (qmi8658_motion). The wom block's interrupt_pin
-    # tells the chip which of ITS pins to use (INT1 = GPIO4 on this board).
     wom:
-      threshold: 50               # mg; ~50mg = light tap, well above ambient noise
-      blanking_time: 0x20         # samples to ignore after fire (debounce)
-      interrupt_pin: 1            # use chip's INT1 (wired to ESP GPIO4)
-      initial_high: true          # idle high, goes low on motion
+      threshold: 50          # milligees; ~light-tap sensitivity
+      blanking_time: 0x20    # samples to debounce after firing
+      interrupt_pin: 1       # chip's INT1 = ESP GPIO4
+      initial_high: true
 
+  # Laser tank-level sensor. Polled at ~10 Hz to keep the laser ranging
+  # near-continuously — the self-heat keeps the optical window above dew
+  # point inside the closed tank lid. LONG mode (3.6 m max) so an open
+  # lid produces real readings instead of NaN.
   - platform: vl53l1x_sensor
     i2c_id: bus_external
     address: 0x29
     name: "Tank Distance"
     id: tank_distance
-    # 100 ms poll vs the 95 ms timing budget = laser ranging near-continuously.
-    # Self-heat keeps the sensor's optical window above dew point, which
-    # otherwise fogs as the espresso machine cools and condenses inside the
-    # lid. Bus_external is uncontended so the higher rate is safe.
     update_interval: 100ms
-    # LONG mode (up to 3.6m). SHORT (1.3m) was a problem with the lid open:
-    # the laser shoots into the room and out-of-range reads as NaN, which
-    # our lambda interprets as "dead zone → FULL". LONG mode returns real
-    # 3m readings instead, which extrapolate to 0% on the calibration.
-    # Tank is dark under the closed lid so ambient IR is not a concern.
     distance_mode: LONG
 
-  # Display-friendly mirrors of the raw sensors. Underlying sensors keep
-  # SI units (m, kg) because downstream lambdas depend on them.
+  # Display-friendly mirrors. The raw sensors keep SI units (m, kg)
+  # because downstream lambdas depend on them.
   - platform: template
     name: "Tank Distance (mm)"
     unit_of_measurement: "mm"
@@ -857,42 +738,14 @@ sensor:
     accuracy_decimals: 0
     update_interval: 200ms
     lambda: |-
-      // m5k10 VL53L1X fork reports distance in METRES; our substitutions
-      // are millimetres, so convert.
-      //
-      // Noise model (observed against a partially-full tank):
-      //   - 30-40% of polls return NaN (status 0x02 = sigma fail =
-      //     specular reflection failure off the water surface).
-      //   - Valid readings are mostly tight (e.g. 91-95mm) but ~10% are
-      //     outliers up to ~10mm high.
-      //
-      // Strategy:
-      //   1. Push valid reads into a 5-sample ring buffer.
-      //   2. Take the median of the buffer's valid entries each cycle.
-      //   3. On a cycle with NaN: do nothing (the buffer's existing
-      //      valid samples carry the value forward).
-      //   4. On boot (buffer all-NaN): default to full.
-      //   5. Clamp the smoothed distance to [full, empty] → percent.
-      //
-      // This kills both the false-100% spikes (dead-zone misinterp on
-      // NaN) and the high-side outliers (median wins).
-      // Piecewise calibration based on Richard's physical marks:
-      //   zero level (200mm below brim) -> sensor reads ~185mm -> 0%
-      //   +5cm                         -> sensor reads ~139mm -> 25%
-      //   +10cm                        -> sensor reads ~76mm  -> 50%
-      //   +15cm                        -> sensor reads ~14mm  -> 75%
-      //   brim                          -> sensor in dead zone -> 100%
-      // Sensor bias grows non-linearly as water approaches the lid
-      // (off-axis lid bounces dominate), hence interpolation rather
-      // than a simple two-point empty/full.
-      // Note: tank_empty_runtime / tank_full_runtime tunables are now
-      // ignored; calibration lives in this table.
-      // Centred-sensor calibration anchors:
-      //   sensor 211mm -> 0%
-      //   sensor 134mm -> 25%
-      //   sensor  80mm -> 50%
-      // Beyond 80mm (closer): linear extrapolation at the 134->80 slope
-      // (= 54mm per 25% = 2.16mm per 1%).
+      // Piecewise-linear calibration anchors (sensor mm → tank %):
+      //   211 mm → 0 %    (drained, just below float-trip)
+      //   134 mm → 25 %   (+5 cm)
+      //    80 mm → 50 %   (+10 cm)
+      //   <80 mm → linear extrapolation at the 134→80 slope
+      // Sensor bias grows non-linearly toward the lid (off-axis bounces),
+      // hence the interpolation rather than a two-point empty/full map.
+      // See docs/calibration.md to re-tune for a different tank.
       auto calibrated_pct = [](float d) -> float {
         float pct;
         if      (d >= 211.0f) pct = 0.0f;
@@ -904,8 +757,8 @@ sensor:
         return pct;
       };
 
-      // 31-sample buffer. NaN entries are pushed too so the buffer
-      // self-clears when sensor goes silent (~6s).
+      // 31-sample ring buffer (~6 s at 5 Hz). NaN entries push too, so
+      // a silent sensor self-clears the buffer over time.
       static const uint8_t WIN = 31;
       static float buf[WIN];
       static bool buf_initialised = false;
@@ -915,12 +768,13 @@ sensor:
       }
       static uint8_t idx = 0;
 
+      // m5k10 VL53L1X fork reports metres; convert to mm.
       float dist_m = id(tank_distance).state;
       buf[idx] = std::isnan(dist_m) ? NAN : dist_m * 1000.0f;
       idx = (idx + 1) % WIN;
 
-      // Find MAX of valid entries — wobble produces shorter readings,
-      // never longer; the max is closest to physical truth.
+      // Take the MAX of valid entries: mounting wobble + lid-edge bounces
+      // produce only-shorter readings, so the longest is closest to truth.
       float max_dist = -1.0f;
       uint8_t valid_count = 0;
       for (uint8_t i = 0; i < WIN; i++) {
@@ -930,17 +784,10 @@ sensor:
         }
       }
 
-      // Compute pct. If buffer is all-NaN, treat as 100% (sensor in
-      // total dead zone) — this also triggers the FULL state below.
+      // All-NaN buffer = sensor in total dead zone (water at brim) → FULL.
       float pct = (valid_count == 0) ? 100.0f : calibrated_pct(max_dist);
-
-      // FULL state when pct exceeds the configurable threshold (default
-      // 85%). Display swaps to "FULL" text with the arc filled green
-      // all the way round. Same flag used for all-NaN dead zone.
       id(tank_pct_is_full) = pct >= id(full_display_threshold).state;
       return pct;
-    # All LVGL updates are driven by the animation interval below — no
-    # on_value here. The interval reads tank_pct.state directly.
 
   - platform: template
     name: "Shots Remaining"
@@ -953,9 +800,10 @@ sensor:
       if (isnan(pct)) return NAN;
       return pct * (float)$shots_per_full_tank / 100.0f;
 
-  # Acaia Lunar — weight (kg, ESPHome SI convention) and flow rate (g/s).
-  # The weight filter mirrors grams into current_weight_g and drives
-  # first-drop detection. The flow filter tracks peak flow during a shot.
+  # Acaia Lunar — weight (kg, ESPHome convention) and flow rate (g/s).
+  # The weight filter mirrors grams into current_weight_g and runs the
+  # scale-driven shot state machine. The flow filter (below) is calculated
+  # by the AcaiaSensor component from the weight history.
   - platform: acaia
     acaia_id: lunar
     weight:
@@ -965,22 +813,20 @@ sensor:
         - lambda: |-
             float g = x * 1000.0f;
             id(current_weight_g) = g;
-            id(last_acaia_activity_ms) = millis();   // active = keep BLE alive
+            id(last_acaia_activity_ms) = millis();
 
-            // Visibility log (>0.5g change), unchanged.
+            // Log significant weight changes for diagnostics.
             static float last_logged = -999.0f;
             if (fabsf(g - last_logged) > 0.5f) {
               last_logged = g;
               ESP_LOGI("scale", "weight=%.1fg", g);
             }
 
-            // ---- Scale-based shot detection ----
-            // Shot start: weight has risen to >1g AND is still rising
-            //             (last sample also delta > 0).
-            // Shot active: refresh last_change_ms whenever weight rises
-            //              by >0.1g.
-            // Shot end:   weight stable for >5s after start.
-            // Discard:    if final duration <8s (cup placement, not a shot).
+            // Scale-driven shot state machine:
+            //   IDLE → EXTRACTING on 3 consecutive rises in espresso range
+            //   EXTRACTING → DONE after 5 s without a significant rise
+            //   Mid-shot tare-or-cup-removal (Δ < -5 g) aborts cleanly
+            //   On finalise: discard if duration < 8 s OR final < 5 g
             uint32_t now = millis();
             static float prev_weight = NAN;
             float delta = std::isnan(prev_weight) ? 0.0f : (g - prev_weight);
@@ -988,17 +834,13 @@ sensor:
 
             uint8_t st = id(shot_state);
 
-            // Track CONSECUTIVE rising samples to filter out tare/bump pulses.
-            // Real espresso flow is sustained — every sample over 100ms shows
-            // a rise. A bump returns to baseline next sample (delta goes
-            // negative or near-zero), resetting the counter.
+            // Sustain check — real flow shows rises across consecutive
+            // samples; bumps return to baseline next sample.
             static uint8_t consec_rises = 0;
             if (delta > 0.1f && delta < 5.0f) consec_rises++;
             else                              consec_rises = 0;
 
-            // Tare or cup-removal detection during a live shot: any single
-            // sample dropping more than 5g means the cup was disturbed.
-            // Abort cleanly so the dashboard's live state can reset.
+            // Mid-shot drop > 5 g = cup disturbed; abort cleanly.
             if (st == 2 && delta < -5.0f) {
               ESP_LOGI("shot", "ABORT (tare/removal, delta=%.1fg)", delta);
               char buf[160];
@@ -1011,28 +853,18 @@ sensor:
               return x;
             }
 
-            // IDLE -> EXTRACTING: significant rising weight in a believable
-            // espresso range, sustained for at least 3 consecutive samples
-            // (~300ms) — kills bump/tare false positives.
+            // IDLE -> EXTRACTING: rising weight in espresso range, sustained
+            // for at least 3 consecutive samples (~300ms). The sustain check
+            // filters out single-sample bumps and tare pulses.
             if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f && consec_rises >= 3) {
-              id(shot_state) = 2;                    // -> EXTRACTING
+              id(shot_state) = 2;
               id(shot_start_ms) = now;
-              id(first_drop_ms) = now;               // weight already >1g
-              id(pump_off_ms) = now;                 // refreshed below
+              id(pump_off_ms) = now;
               id(peak_flow_g_s) = 0.0f;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
-              // Preinfusion = how long ago the pump was detected.
-              // If pump_on_ms is recent (<60s) we have a real measurement;
-              // if stale or zero, IMU missed it -> log preinf=0.
-              uint32_t preinf_ms = 0;
-              if (id(pump_on_ms) > 0 && (now - id(pump_on_ms)) < 60000) {
-                preinf_ms = now - id(pump_on_ms);
-              }
-              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%% preinf=%.1fs)",
-                       g, id(tank_pct_at_shot_start), preinf_ms / 1000.0f);
-              id(first_drop_ms) = now;
-              id(shot_start_ms) = (preinf_ms > 0) ? id(pump_on_ms) : now;
+              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%%)",
+                       g, id(tank_pct_at_shot_start));
 
               // MQTT: emit shot/start event for the dashboard.
               char mqtt_buf[160];
@@ -1042,16 +874,13 @@ sensor:
                 std::isnan(id(tank_pct_at_shot_start)) ? -1.0f : id(tank_pct_at_shot_start));
               id(mqtt_client).publish("coffee/shot/start", mqtt_buf);
             }
-            // EXTRACTING: refresh "last activity" timestamp whenever
-            // weight rises significantly. We re-purpose pump_off_ms
-            // to mean "last weight-change time" — settling timer
-            // counts from this.
+            // EXTRACTING: refresh the settling-timer reference on every
+            // significant rise.
             else if (st == 2 && delta > 0.1f) {
               id(pump_off_ms) = now;
             }
 
-            // MQTT: per-sample shot record at the Acaia's notification rate
-            // (~10 Hz on the Lunar). Drives the live dashboard graph.
+            // MQTT: per-sample record for the live dashboard graph.
             uint8_t st_now = id(shot_state);
             if (st_now == 2 || st_now == 3) {
               float flow = id(latest_flow_g_s);
@@ -1070,9 +899,9 @@ sensor:
       state_topic: coffee/scale/flow
       filters:
         - lambda: |-
-            // Mirror latest flow for the weight filter's MQTT publish.
+            // Mirror for the weight filter's MQTT publish (avoids a cross-
+            // sensor circular dependency) and track peak flow per shot.
             id(latest_flow_g_s) = std::isnan(x) ? 0.0f : x;
-            // Track peak flow during a live shot.
             if (!std::isnan(x) &&
                 (id(shot_state) == 2 || id(shot_state) == 3) &&
                 x > id(peak_flow_g_s)) {

@@ -1,6 +1,8 @@
 # Home Assistant integration
 
-Once HA is running on your Mac Mini's Docker stack, the coffee-tank device will integrate natively over its ESPHome API — every sensor and number we've defined becomes a HA entity automatically.
+The coffee-tank device speaks ESPHome's native API, so HA discovers
+every sensor and number entity automatically — no MQTT discovery
+fiddling required.
 
 ## Setting up the integration
 
@@ -20,16 +22,16 @@ Once HA is running on your Mac Mini's Docker stack, the coffee-tank device will 
 ## Entities you'll see in HA
 
 | Entity | What it is |
-|--------|------------|
-| `sensor.tank_percent_full` | The dial value (0–100, or 100+with FULL state) |
-| `sensor.tank_distance_mm` | Raw VL53L1X reading, post-MAX-filter |
+|---|---|
+| `sensor.tank_percent_full` | Dial value (0–100; pegs at 100 in FULL state) |
+| `sensor.tank_distance_mm` | Raw VL53L1X reading post-filter |
 | `sensor.shots_remaining` | Estimated double-shots left in the tank |
-| `sensor.scale_weight_g` | Live Acaia weight, grams |
-| `sensor.scale_flow` | Live flow rate from Acaia, g/s |
+| `sensor.scale_weight_g` | Live Acaia weight in grams |
+| `sensor.scale_flow` | Live flow rate from Acaia in g/s |
+| `binary_sensor.qmi_motion` | Wake-on-Motion line state |
 | `light.display_backlight` | Display backlight (controllable) |
-| `number.pump_engage_threshold` | Live-tunable IMU threshold |
-| `number.full_display_threshold_*` | The %% above which the dial says FULL |
-| (IMU accel x/y/z are `internal:` — not exposed to HA, on purpose) |
+| `number.full_display_threshold` | % above which the dial says FULL |
+| `text_sensor.last_reset_reason` | Cause of the most recent boot |
 
 ## Automation: low-water push notification
 
@@ -59,14 +61,14 @@ Once HA is running on your Mac Mini's Docker stack, the coffee-tank device will 
 
 `mobile_app_<your-phone-id>` is whatever HA assigned when you installed the Companion app on your phone — check *Settings → Devices*.
 
-## More automation ideas (once MQTT shot logging is up)
+## More automation ideas (with MQTT shot logging)
 
-- **No-coffee-yet morning nudge**: if no shot pulled by 10:00, optional reminder.
-- **Daily summary**: at 22:00, "you pulled N shots today, average Xs preinfusion, average Yg yield".
-- **Long preinf alert**: if last shot's preinf > 15s, "puck might be stale or grind too fine".
-- **Out-of-cleaning-cycle warning**: count days since last cafiza shot, remind weekly.
+- **No-coffee morning nudge** — no shot by 10:00 → reminder.
+- **Daily summary** — at 22:00, count of shots and average yield.
+- **Out-of-cleaning warning** — count days since last cafiza shot, remind weekly.
 
-These all live HA-side once shot records are flowing into MQTT. The firmware doesn't need to know about any of it.
+These live HA-side and consume the MQTT shot stream; the firmware
+doesn't need to know about any of it.
 
 ## Dashboard cards
 
@@ -92,5 +94,3 @@ cards:
       - sensor.scale_flow
       - light.display_backlight
 ```
-
-That gives you a coffee-machine card on whatever dashboard you put it in.

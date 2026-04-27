@@ -2,9 +2,10 @@
 
 The dial maps **VL53L1X laser distance** (mm, sensor-to-water-surface) to a **water-level percent (0–100%)** and a categorical **FULL** state. The mapping is non-linear because the sensor's bias grows as the water surface approaches the lid (off-axis returns from the lid edge dominate at close range), so a simple two-point empty/full doesn't fit.
 
-## Current calibration (sensor centred on lid, 2026-04-26)
+## Default calibration
 
-Three **piecewise-linear anchors**:
+Three **piecewise-linear anchors**, measured with the sensor centred
+on the lid of a Synchronika tank:
 
 | Sensor distance | Dial % | Physical water level (above float-trip) |
 |----------------:|-------:|---------------------------------------|
@@ -34,7 +35,7 @@ Display swaps the centre digit to "FULL" (with the arc filled green all the way 
 - All-NaN buffer (sensor in deep dead-zone), OR
 - Computed pct ≥ `Full Display Threshold (%)` (web-UI tunable, default **85%**)
 
-Both conditions set the `tank_pct_is_full` global. The 85% threshold corresponds to roughly +12.5 cm on Richard's tank — the empirical edge of where the sensor still gives meaningful readings before the dead-zone artefacts dominate.
+Both conditions set the `tank_pct_is_full` global. 85% corresponds to roughly +12.5 cm above the zero anchor — the empirical edge of where the sensor still gives meaningful readings before dead-zone artefacts dominate.
 
 ## Live tuning
 
@@ -53,6 +54,3 @@ If you move the sensor (e.g. install the 3D-printed bracket), the calibration an
 4. Update the three constants in `tank_pct` lambda; reflash
 5. Watch real shots, tune `Full Display Threshold (%)` in web UI to taste
 
-## Memory note
-
-Earlier iterations used 75th-percentile filtering. Switched to MAX after Richard's insight that wobble is one-sided (only undershoots). MAX is exact for our noise model; 75th-percentile was a robust approximation.
