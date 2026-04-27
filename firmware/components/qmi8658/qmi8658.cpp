@@ -59,7 +59,7 @@ void QMI8658Component::setup() {
         this->gyro_odr_,
         this->gyro_lpf_mode_);
 
-    if (this->interrupt_pin_1_ != nullptr)  // Don't seem to work very well? Use interrupt 2
+    if (this->interrupt_pin_1_ != nullptr)
     {
         this->interrupt_pin_1_->setup();
         qmi8658.enableINT(SensorQMI8658::IntPin::INTERRUPT_PIN_1);
