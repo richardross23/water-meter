@@ -64,6 +64,14 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  - id: touch_start_x
+    type: int16_t
+    initial_value: '0'
+    restore_value: false
+  - id: touch_last_x
+    type: int16_t
+    initial_value: '0'
+    restore_value: false
   - id: last_tap_ms
     type: uint32_t
     initial_value: '0'
@@ -130,6 +138,20 @@ globals:
   - id: ble_currently_enabled
     type: bool
     initial_value: 'true'
+    restore_value: false
+  # Laser freshness — bumped on every tank_distance publish (NaN or
+  # not). Tracks "sensor is alive" rather than "sensor sees water" so a
+  # brim-full dead-zone tank doesn't make the icon turn red.
+  - id: last_laser_publish_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Weight-notification freshness — bumped only on actual Acaia weight
+  # data (not BLE adv), so the scale indicator distinguishes "we're
+  # getting weight" from "scale's advertising but maybe paired elsewhere".
+  - id: last_weight_notif_ms
+    type: uint32_t
+    initial_value: '0'
     restore_value: false
 
 # Long-press timer. Armed on touch-down, cancelled on lift before 1.5 s.
@@ -306,13 +328,21 @@ touchscreen:
         - lambda: |-
             id(last_motion_ms) = millis();
             id(touch_start_ms) = millis();
-            ESP_LOGI("touch", "down (shot_state=%u)", id(shot_state));
+            id(touch_start_x) = touch.x;
+            id(touch_last_x) = touch.x;
+            ESP_LOGI("touch", "down x=%d (shot_state=%u)", touch.x, id(shot_state));
             // Touch-down dismisses the DONE summary immediately.
             if (id(shot_state) == 4) {
               id(shot_state) = 0;
               ESP_LOGI("touch", "DONE dismissed");
             }
         - script.execute: long_press_timer
+    on_update:
+      then:
+        - lambda: |-
+            for (auto &p : touches) {
+              id(touch_last_x) = p.x;
+            }
     on_release:
       then:
         - script.stop: long_press_timer
@@ -321,12 +351,33 @@ touchscreen:
               id(long_press_handled) = false;
               return;
             }
+            // Swipe detection — horizontal travel > 60 px wins over tap.
+            int16_t dx = id(touch_last_x) - id(touch_start_x);
+        # Horizontal swipe right → previous page; swipe left → next page.
+        - if:
+            condition:
+              lambda: |-
+                int16_t dx = id(touch_last_x) - id(touch_start_x);
+                return dx <= -60;
+            then:
+              - lvgl.page.next:
+              - lambda: 'ESP_LOGI("touch", "swipe left -> next page");'
+        - if:
+            condition:
+              lambda: |-
+                int16_t dx = id(touch_last_x) - id(touch_start_x);
+                return dx >= 60;
+            then:
+              - lvgl.page.previous:
+              - lambda: 'ESP_LOGI("touch", "swipe right -> prev page");'
+        - lambda: |-
+            // Tap / double-tap path (only when not a swipe).
+            int16_t dx = id(touch_last_x) - id(touch_start_x);
+            if (abs(dx) >= 60) return;
 
             uint32_t now = millis();
             uint32_t duration = now - id(touch_start_ms);
-            if (duration >= 500) {
-              return;
-            }
+            if (duration >= 500) return;
 
             uint32_t since_last = now - id(last_tap_ms);
             id(last_tap_ms) = now;
@@ -394,7 +445,19 @@ interval:
           }
       - lvgl.arc.update:
           id: water_arc
-          value: !lambda 'return id(tank_pct_is_full) ? 100 : (int) roundf(id(animated_pct));'
+          value: !lambda |-
+            uint8_t s = id(shot_state);
+            if (s == 0) {
+              // IDLE: tank level
+              return id(tank_pct_is_full) ? 100 : (int) roundf(id(animated_pct));
+            }
+            // Shot active or DONE: weight progress on a 0–50 g scale
+            // (40 g = 80 % arc fill = the target line; >50 g caps).
+            float w = (s == 4) ? id(final_shot_weight_g) : id(current_weight_g);
+            float pct = w * 2.0f;   // 50 g → 100 %
+            if (pct < 0)   pct = 0;
+            if (pct > 100) pct = 100;
+            return (int) roundf(pct);
       - lvgl.label.update:
           id: pct_label
           text: !lambda |-
@@ -402,25 +465,45 @@ interval:
             static char buf[16];
             if (s == 0) {
               if (id(tank_pct_is_full)) snprintf(buf, sizeof(buf), "FULL");
-              else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
+              else snprintf(buf, sizeof(buf), "%.0f", id(animated_pct));
             } else if (s == 4) {
-              // Frozen — live scale can go negative if the cup is lifted
-              // before the Lunar's post-shot auto-tare fires.
-              snprintf(buf, sizeof(buf), "%.1fg", id(final_shot_weight_g));
+              snprintf(buf, sizeof(buf), "%.1f", id(final_shot_weight_g));
             } else {
-              // Live shot: grams is the headline, seconds is the subtitle.
-              snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
+              snprintf(buf, sizeof(buf), "%.1f", id(current_weight_g));
             }
             return buf;
+      - lvgl.label.update:
+          id: unit_pct_label
+          text: !lambda |-
+            return std::string((id(shot_state) == 0 && !id(tank_pct_is_full)) ? "%" : "");
+          hidden: !lambda |-
+            return !(id(shot_state) == 0 && !id(tank_pct_is_full));
+      - lvgl.label.update:
+          id: unit_g_label
+          text: !lambda |-
+            uint8_t s = id(shot_state);
+            return std::string((s == 2 || s == 3 || s == 4) ? "g" : "");
+          hidden: !lambda |-
+            uint8_t s = id(shot_state);
+            return !(s == 2 || s == 3 || s == 4);
       - lvgl.widget.update:
           id: water_arc
           indicator:
             arc_color: !lambda |-
+              uint8_t s = id(shot_state);
+              if (s != 0) {
+                // Shot states: colour by overshoot risk.
+                float w = (s == 4) ? id(final_shot_weight_g) : id(current_weight_g);
+                if (w >= 45.0f) return lv_color_hex(0xE84A5F);   // red — overshoot
+                if (w >= 40.0f) return lv_color_hex(0xF4C430);   // amber — at target line
+                return lv_color_hex(0x5BC97A);                   // green — on track
+              }
+              // IDLE: tank level bands.
               float p = id(animated_pct);
-              if (p >= 50.0f) return lv_color_hex(0x4CAF50);  // green
-              if (p >= 25.0f) return lv_color_hex(0xFFC107);  // amber
-              if (p >= 15.0f) return lv_color_hex(0xFF8A1A);  // orange
-              return lv_color_hex(0xF44336);                  // red
+              if (p >= 50.0f) return lv_color_hex(0x5BC97A);  // green
+              if (p >= 25.0f) return lv_color_hex(0xF4C430);  // amber
+              if (p >= 15.0f) return lv_color_hex(0xFF7849);  // orange
+              return lv_color_hex(0xE84A5F);                  // red
       - lvgl.label.update:
           id: subtitle_label
           text: !lambda |-
@@ -439,11 +522,16 @@ interval:
             } else if (st == 1) {
               snprintf(buf, sizeof(buf), "preinfusion");
             } else if (st == 2 || st == 3) {
+              // Live shot: grams already in the headline; subtitle shows
+              // elapsed time + current flow rate.
               float elapsed = (millis() - id(shot_start_ms)) / 1000.0f;
-              snprintf(buf, sizeof(buf), "%.1fs", elapsed);
+              snprintf(buf, sizeof(buf), "%.1fs  %.1fg/s",
+                       elapsed, id(latest_flow_g_s));
             } else { // 4 = DONE
               float duration = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
-              snprintf(buf, sizeof(buf), "%.1fs", duration);
+              float avg_flow = (duration > 0.01f)
+                  ? id(final_shot_weight_g) / duration : 0.0f;
+              snprintf(buf, sizeof(buf), "%.1fs  %.1fg/s", duration, avg_flow);
             }
             return buf;
       - lvgl.label.update:
@@ -453,18 +541,42 @@ interval:
             float p = id(animated_pct);
             if (st == 0) {
               bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
-              if (refilling) return lv_color_hex(0xF44336);
-              return lv_color_hex(0x808080);
+              if (refilling) return lv_color_hex(0xE84A5F);
+              return lv_color_hex(0x8B8B98);
             }
             // Live shot / done: brighter for visibility while pulling.
-            return lv_color_hex(0xE8E8E8);
-      - lvgl.widget.update:
-          id: scale_indicator
-          hidden: !lambda |-
-            // Visible only when the Acaia is actively pushing data (≤ 5 s).
-            uint32_t last = id(last_acaia_activity_ms);
-            if (last == 0) return true;
-            return (millis() - last) > 5000;
+            return lv_color_hex(0xF0F0F5);
+      # Status icon row: WiFi / MQTT / laser / scale.
+      - lvgl.label.update:
+          id: status_wifi
+          text_color: !lambda |-
+            return WiFi.isConnected() ? lv_color_hex(0x5BC97A)
+                                      : lv_color_hex(0xE84A5F);
+      - lvgl.label.update:
+          id: status_mqtt
+          text_color: !lambda |-
+            return id(mqtt_client).is_connected() ? lv_color_hex(0x5BC97A)
+                                                  : lv_color_hex(0xE84A5F);
+      - lvgl.label.update:
+          id: status_laser
+          text_color: !lambda |-
+            // Healthy = sensor is publishing (any value, NaN included).
+            // Dead-zone NaN counts as alive — the chip is doing its job.
+            uint32_t last = id(last_laser_publish_ms);
+            if (last == 0) return lv_color_hex(0x404048);          // gray = booting
+            if ((millis() - last) > 5000) return lv_color_hex(0xE84A5F);  // red = silent
+            return lv_color_hex(0x5BC97A);                         // green = alive
+      - lvgl.label.update:
+          id: status_scale
+          text_color: !lambda |-
+            // gray = not paired, amber = paired but quiet, blue = transmitting.
+            // Acaia suppresses redundant updates when weight is static, so 30 s
+            // tolerance keeps the dot blue during normal idle.
+            bool connected = id(lunar_ble).connected();
+            uint32_t last = id(last_weight_notif_ms);
+            if (!connected) return lv_color_hex(0x404048);
+            if (last == 0 || (millis() - last) > 30000) return lv_color_hex(0xF4C430);
+            return lv_color_hex(0x0099FF);
 
   # 5 Hz house-keeping: shot-finalise timer, DONE-display timer, backlight
   # idle-off, BLE arming. (Wake-on-motion is event-driven via the
@@ -548,34 +660,132 @@ interval:
             id(shot_state) = 0;
           }
 
+  # 1 Hz diagnostics page update — text labels showing connectivity +
+  # raw sensor values. Slower than the dial because the data isn't
+  # time-critical and slower updates reduce LVGL redraw load.
+  - interval: 1s
+    then:
+      - lvgl.label.update:
+          id: diag_wifi
+          text: !lambda |-
+            static char buf[32];
+            if (WiFi.isConnected()) {
+              snprintf(buf, sizeof(buf), "WiFi   %d dBm", WiFi.RSSI());
+            } else {
+              snprintf(buf, sizeof(buf), "WiFi   offline");
+            }
+            return buf;
+      - lvgl.label.update:
+          id: diag_ip
+          text: !lambda |-
+            static char buf[24];
+            if (WiFi.isConnected()) {
+              snprintf(buf, sizeof(buf), "%s", WiFi.localIP().toString().c_str());
+            } else {
+              snprintf(buf, sizeof(buf), "no IP");
+            }
+            return buf;
+      - lvgl.label.update:
+          id: diag_mqtt
+          text: !lambda |-
+            return std::string(id(mqtt_client).is_connected() ? "MQTT   online" : "MQTT   offline");
+      - lvgl.label.update:
+          id: diag_tank
+          text: !lambda |-
+            static char buf[32];
+            float d_m = id(tank_distance).state;
+            float pct = id(tank_pct).state;
+            if (std::isnan(d_m)) snprintf(buf, sizeof(buf), "Tank   --   %.0f%%", pct);
+            else                 snprintf(buf, sizeof(buf), "Tank   %.0fmm  %.0f%%", d_m * 1000.0f, pct);
+            return buf;
+      - lvgl.label.update:
+          id: diag_scale
+          text: !lambda |-
+            static char buf[32];
+            if (id(last_weight_notif_ms) == 0) {
+              snprintf(buf, sizeof(buf), "Scale  off");
+            } else {
+              uint32_t age = (millis() - id(last_weight_notif_ms)) / 1000;
+              snprintf(buf, sizeof(buf), "Scale  %.1fg  %us",
+                       id(current_weight_g), age);
+            }
+            return buf;
+      - lvgl.label.update:
+          id: diag_uptime
+          text: !lambda |-
+            static char buf[24];
+            uint32_t s = millis() / 1000;
+            uint32_t h = s / 3600;
+            uint32_t m = (s % 3600) / 60;
+            snprintf(buf, sizeof(buf), "Up     %uh %02um", h, m);
+            return buf;
+      - lvgl.label.update:
+          id: diag_heap
+          text: !lambda |-
+            static char buf[24];
+            snprintf(buf, sizeof(buf), "Heap   %u KB", ESP.getFreeHeap() / 1024);
+            return buf;
+      - lvgl.label.update:
+          id: diag_reset
+          text: !lambda |-
+            static char buf[32];
+            snprintf(buf, sizeof(buf), "Reset  %s",
+                     id(last_reset_reason).has_state()
+                       ? id(last_reset_reason).state.c_str() : "--");
+            return buf;
+
 color:
   - id: col_bg
     hex: "000000"
-  - id: col_track   # dim background arc
-    hex: "1F1F1F"
-  - id: col_text
-    hex: "E8E8E8"
-  - id: col_subtle
-    hex: "808080"
-  - id: col_green
-    hex: "4CAF50"
-  - id: col_amber
-    hex: "FFC107"
-  - id: col_orange
-    hex: "FF8A1A"
-  - id: col_red
-    hex: "F44336"
+  - id: col_track       # invisible — only the active arc shows
+    hex: "000000"
+  - id: col_text        # near-white, slightly cool tint
+    hex: "F0F0F5"
+  - id: col_subtle      # muted blue-gray for secondary text
+    hex: "8B8B98"
+  - id: col_green       # emerald — slightly less Crayola than Material
+    hex: "5BC97A"
+  - id: col_amber       # saffron — warmer than Material amber
+    hex: "F4C430"
+  - id: col_orange      # coral
+    hex: "FF7849"
+  - id: col_red         # crimson — softer than Material red
+    hex: "E84A5F"
 
 font:
   # Glyph sets are trimmed to what's actually rendered (saves flash).
-  - file: "gfonts://Roboto@500"
+  # Inter is purpose-designed for UI — cleaner than Roboto at every size.
+  - file: "gfonts://Inter@200"
     id: font_huge
     size: 64
     glyphs: "0123456789%.:sg- FUL"
-  - file: "gfonts://Roboto@500"
+  - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%EFILRUaefghilnoprstu"
+    glyphs: "0123456789 .~%/EFILRUaefghilnoprstu"
+  # Medium-size suffix for the 'g' unit on the headline — sits between
+  # font_huge (64) and font_small (22) so the unit is legible without
+  # competing visually with the digits.
+  - file: "gfonts://Inter@200"
+    id: font_med
+    size: 32
+    glyphs: "g"
+  # Diagnostic page font — JetBrains Mono for that aligned, technical
+  # readout feel. Mono ensures columns line up across rows.
+  - file: "gfonts://JetBrains+Mono@400"
+    id: font_diag
+    size: 16
+    glyphs: " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:-/.,%"
+  # Material Symbols Outlined — only the 4 codepoints we render in the
+  # status icon row, so the trimmed font is small (~12-18 KB at 18 px).
+  - file: "gfonts://Material+Symbols+Outlined"
+    id: font_icons
+    size: 18
+    glyphs:
+      - "\U0000E63E"   # wifi
+      - "\U0000E2BD"   # cloud (MQTT broker)
+      - "\U0000EA0B"   # bolt (laser tank sensor)
+      - "\U0000E1A7"   # bluetooth (Acaia scale)
 
 display:
   - platform: ili9xxx
@@ -603,6 +813,45 @@ lvgl:
       bg_color: col_bg
       bg_opa: COVER
       widgets:
+        # Status icon row — at-a-glance health check at the top of every
+        # screen. Material Symbols glyphs, recoloured by the 200 ms loop:
+        #   green  = healthy
+        #   blue   = scale actively transmitting (only used for bluetooth)
+        #   amber  = stale / paired but quiet
+        #   red    = failed
+        #   gray   = unknown / not yet seen
+        - label:
+            id: status_wifi
+            align: TOP_MID
+            x: -42
+            y: 38
+            text: "\U0000E63E"
+            text_font: font_icons
+            text_color: col_subtle
+        - label:
+            id: status_mqtt
+            align: TOP_MID
+            x: -14
+            y: 38
+            text: "\U0000E2BD"
+            text_font: font_icons
+            text_color: col_subtle
+        - label:
+            id: status_laser
+            align: TOP_MID
+            x: 14
+            y: 38
+            text: "\U0000EA0B"
+            text_font: font_icons
+            text_color: col_subtle
+        - label:
+            id: status_scale
+            align: TOP_MID
+            x: 42
+            y: 38
+            text: "\U0000E1A7"
+            text_font: font_icons
+            text_color: col_subtle
         # Apple-watch-style ring: 12 px wide, full 360°, starts at 12 o'clock.
         - arc:
             id: water_arc
@@ -626,25 +875,16 @@ lvgl:
               arc_width: 12
               arc_color: col_green   # updated by the colour-band lambda
               arc_rounded: true
+              shadow_width: 10
+              shadow_color: col_green
+              shadow_opa: 50%
             knob:
               bg_opa: TRANSP
               border_opa: TRANSP
               pad_all: 0
-        # Scale-connected dot. Bluetooth-blue, above the % digit. Visible
-        # when Acaia weight notifications are flowing (≤ 5 s old).
-        - obj:
-            id: scale_indicator
-            align: CENTER
-            y: -55
-            width: 10
-            height: 10
-            radius: 5
-            bg_color: 0x0099FF
-            bg_opa: COVER
-            border_opa: TRANSP
-            pad_all: 0
-            hidden: true
         # Headline number: tank %, live shot grams, or final grams.
+        # The unit suffix is on a separate smaller label — keeps the digits
+        # visually dominant.
         - label:
             id: pct_label
             align: CENTER
@@ -652,13 +892,108 @@ lvgl:
             text: "--"
             text_font: font_huge
             text_color: col_text
-        # Subtitle: "~70 shots" / "REFILL" / live elapsed seconds.
+        # Suffix for the % unit (IDLE state) — full headline size to match
+        # the digits, the way you'd write "85%" by hand.
+        - label:
+            id: unit_pct_label
+            align_to:
+              id: pct_label
+              align: OUT_RIGHT_BOTTOM
+              x: 0
+              y: 0
+            text: ""
+            text_font: font_huge
+            text_color: col_text
+            hidden: true
+        # Suffix for the g unit (shot states) — half-size so the digits
+        # carry visual weight rather than the unit.
+        - label:
+            id: unit_g_label
+            align_to:
+              id: pct_label
+              align: OUT_RIGHT_BOTTOM
+              x: 2
+              y: -10
+            text: ""
+            text_font: font_med
+            text_color: col_subtle
+            hidden: true
+        # Subtitle: tank state ("~70 shots", "REFILL"), or live shot
+        # stats during EXTRACTING (seconds + flow), or final duration
+        # during DONE.
         - label:
             id: subtitle_label
             align: CENTER
             y: 60
             text: ""
             text_font: font_small
+            text_color: col_subtle
+
+    # Second page — diagnostics. Swipe-accessible from page_water.
+    # 8 lines of text-state readouts, one per topic. Updated at 1 Hz.
+    - id: page_diagnostics
+      width: 240
+      height: 240
+      bg_color: 0x0A0A14
+      bg_grad_color: 0x000000
+      bg_grad_dir: VER
+      bg_opa: COVER
+      widgets:
+        - label:
+            id: diag_wifi
+            align: CENTER
+            y: -72
+            text: ""
+            text_font: font_diag
+            text_color: col_text
+        - label:
+            id: diag_ip
+            align: CENTER
+            y: -52
+            text: ""
+            text_font: font_diag
+            text_color: col_subtle
+        - label:
+            id: diag_mqtt
+            align: CENTER
+            y: -32
+            text: ""
+            text_font: font_diag
+            text_color: col_text
+        - label:
+            id: diag_tank
+            align: CENTER
+            y: -12
+            text: ""
+            text_font: font_diag
+            text_color: col_text
+        - label:
+            id: diag_scale
+            align: CENTER
+            y: 8
+            text: ""
+            text_font: font_diag
+            text_color: col_text
+        - label:
+            id: diag_uptime
+            align: CENTER
+            y: 28
+            text: ""
+            text_font: font_diag
+            text_color: col_subtle
+        - label:
+            id: diag_heap
+            align: CENTER
+            y: 48
+            text: ""
+            text_font: font_diag
+            text_color: col_subtle
+        - label:
+            id: diag_reset
+            align: CENTER
+            y: 68
+            text: ""
+            text_font: font_diag
             text_color: col_subtle
 
 # Vendored components live in firmware/components/.
@@ -719,6 +1054,8 @@ sensor:
     id: tank_distance
     update_interval: 100ms
     distance_mode: LONG
+    on_value:
+      - lambda: 'id(last_laser_publish_ms) = millis();'
 
   # Display-friendly mirrors. The raw sensors keep SI units (m, kg)
   # because downstream lambdas depend on them.
@@ -827,6 +1164,7 @@ sensor:
             float g = x * 1000.0f;
             id(current_weight_g) = g;
             id(last_acaia_activity_ms) = millis();
+            id(last_weight_notif_ms) = millis();
 
             // Log significant weight changes for diagnostics.
             static float last_logged = -999.0f;
@@ -853,6 +1191,16 @@ sensor:
             if (delta > 0.1f && delta < 5.0f) consec_rises++;
             else                              consec_rises = 0;
 
+            // Earliest-rise tracking — used to backdate shot_start_ms when
+            // a shot is later confirmed, so reported duration matches the
+            // dashboard's view (which sees the slow-drip phase via its
+            // rolling buffer). Reset whenever weight returns to baseline.
+            static uint32_t earliest_rise_ms = 0;
+            if (st == 0) {
+              if (g < 0.1f) earliest_rise_ms = 0;
+              else if (g > 0.2f && earliest_rise_ms == 0) earliest_rise_ms = now;
+            }
+
             // Mid-shot drop > 5 g = cup disturbed; abort cleanly.
             if (st == 2 && delta < -5.0f) {
               ESP_LOGI("shot", "ABORT (tare/removal, delta=%.1fg)", delta);
@@ -871,13 +1219,18 @@ sensor:
             // filters out single-sample bumps and tare pulses.
             if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f && consec_rises >= 3) {
               id(shot_state) = 2;
-              id(shot_start_ms) = now;
+              // Backdate to the earliest detectable rise so the reported
+              // duration matches the dashboard's view of the curve.
+              id(shot_start_ms) = (earliest_rise_ms != 0)
+                  ? earliest_rise_ms : now;
+              earliest_rise_ms = 0;
               id(pump_off_ms) = now;
               id(peak_flow_g_s) = 0.0f;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
-              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%%)",
-                       g, id(tank_pct_at_shot_start));
+              uint32_t backdate_ms = now - id(shot_start_ms);
+              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%% backdated=%ums)",
+                       g, id(tank_pct_at_shot_start), backdate_ms);
 
               // MQTT: emit shot/start event for the dashboard.
               char mqtt_buf[160];
