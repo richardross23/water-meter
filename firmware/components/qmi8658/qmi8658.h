@@ -27,6 +27,15 @@ class QMI8658Component : public PollingComponent, public i2c::I2CDevice {
         void set_gyro_odr(SensorQMI8658::GyroODR gyro_odr) { gyro_odr_ = gyro_odr; }
         void set_gyro_lpf_mode(SensorQMI8658::LpfMode gyro_lpf_mode) { gyro_lpf_mode_ = gyro_lpf_mode; }
 
+        // Wake-on-Motion mode: chip self-monitors accel and only raises INT
+        // when motion exceeds threshold. No I²C polling once configured —
+        // eliminates bus contention with neighbouring devices.
+        void set_wom_enabled(bool enabled) { wom_enabled_ = enabled; }
+        void set_wom_threshold(uint8_t threshold_mg) { wom_threshold_ = threshold_mg; }
+        void set_wom_blanking_time(uint8_t blanking) { wom_blanking_time_ = blanking; }
+        void set_wom_pin(uint8_t pin_num) { wom_pin_num_ = pin_num; }
+        void set_wom_initial_high(bool high) { wom_initial_high_ = high; }
+
         void set_interrupt_pin_1(GPIOPin *interrupt_pin) { interrupt_pin_1_ = interrupt_pin; }
         void set_interrupt_pin_2(GPIOPin *interrupt_pin) { interrupt_pin_2_ = interrupt_pin; }
         void set_accel_x_sensor(sensor::Sensor *accel_x_sensor) { accel_x_sensor_ = accel_x_sensor; }
@@ -45,6 +54,12 @@ class QMI8658Component : public PollingComponent, public i2c::I2CDevice {
         SensorQMI8658::GyroRange gyro_range_;
         SensorQMI8658::GyroODR gyro_odr_;
         SensorQMI8658::LpfMode gyro_lpf_mode_;
+
+        bool wom_enabled_{false};
+        uint8_t wom_threshold_{50};         // milligees, default 50mg = light tap sensitivity
+        uint8_t wom_blanking_time_{0x20};   // samples to ignore after a fire — debounce
+        uint8_t wom_pin_num_{1};            // 1 or 2; INT1 is on GPIO4 on this board
+        bool wom_initial_high_{true};       // INT line idle state; goes inverted on motion
 
         GPIOPin *interrupt_pin_1_{nullptr};
         GPIOPin *interrupt_pin_2_{nullptr};

@@ -41,7 +41,33 @@ void QMI8658Component::setup() {
 #endif  // PLATFORM
 
     ESP_LOGI(TAG, "Device ID: %x",qmi8658.getChipID());
-    
+
+    if (this->wom_enabled_) {
+        // Wake-on-Motion mode: chip resets, configures itself to watch accel
+        // at low-power ODR, raises the chosen INT pin when delta exceeds
+        // threshold. Stops here — no polling, no data output, no further
+        // I²C traffic until we explicitly disable WoM.
+        SensorQMI8658::IntPin pin = (this->wom_pin_num_ == 2)
+            ? SensorQMI8658::IntPin::INTERRUPT_PIN_2
+            : SensorQMI8658::IntPin::INTERRUPT_PIN_1;
+        if (this->interrupt_pin_1_ != nullptr) this->interrupt_pin_1_->setup();
+        if (this->interrupt_pin_2_ != nullptr) this->interrupt_pin_2_->setup();
+        bool ok = qmi8658.configWakeOnMotion(
+            this->wom_threshold_,
+            SensorQMI8658::ACC_ODR_LOWPOWER_128Hz,
+            pin,
+            this->wom_initial_high_ ? 1 : 0,
+            this->wom_blanking_time_,
+            this->accel_range_);
+        if (ok) {
+            ESP_LOGI(TAG, "WoM enabled: threshold=%umg pin=INT%u blanking=%u",
+                     this->wom_threshold_, this->wom_pin_num_, this->wom_blanking_time_);
+        } else {
+            ESP_LOGE(TAG, "WoM configuration failed");
+        }
+        return;  // skip polling-mode setup
+    }
+
     qmi8658.configAccelerometer(
         this->accel_range_,
         this->accel_odr_,
@@ -66,10 +92,6 @@ void QMI8658Component::setup() {
         ESP_LOGI(TAG, "Interrupt 2 enabled");
     }
 
-    // TODO: Disable polling when using interrupt?
-    // if (this->interrupt_pin_1_ != nullptr || this->interrupt_pin_2_ != nullptr)
-    // {}
-
     if (this->accel_x_sensor_ != nullptr || this->accel_y_sensor_ != nullptr || this->accel_z_sensor_ != nullptr)
     {
         ESP_LOGI(TAG, "Enabling Accelerometer");
@@ -81,9 +103,6 @@ void QMI8658Component::setup() {
         ESP_LOGI(TAG, "Enabling Gyroscope");
         qmi8658.enableGyroscope();
     }
-
-    // TODO: Need to define the log_e log_i, log_d functions to use native ESPHome loggers
-    // qmi8658.dumpCtrlRegister();               // printf register configuration information
 }
 
 void QMI8658Component::dump_config() {
@@ -105,6 +124,10 @@ void QMI8658Component::dump_config() {
 }
 
 void QMI8658Component::loop() {
+    if (this->wom_enabled_) {
+        // INT line is wired to a separate gpio binary_sensor — nothing to do here.
+        return;
+    }
     PollingComponent::loop();
 
     if (this->interrupt_pin_1_ != nullptr)
@@ -122,6 +145,8 @@ void QMI8658Component::loop() {
 }
 
 void QMI8658Component::update() {
+    if (this->wom_enabled_) return;  // no polling in WoM mode
+
     if (qmi8658.getDataReady()) {
         float temperature = qmi8658.getTemperature_C();
         ESP_LOGD(TAG, ">      %lu   %.2f ℃", qmi8658.getTimestamp(), temperature);

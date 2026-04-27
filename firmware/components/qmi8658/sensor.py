@@ -33,6 +33,12 @@ CONF_GYROSCOPE_RANGE = "gyroscope_range"
 CONF_GYROSCOPE_ODR = "gyroscope_odr"
 CONF_GYROSCOPE_LPF_MODE = "gyroscope_lpf_mode"
 
+CONF_WOM = "wom"
+CONF_WOM_THRESHOLD = "threshold"
+CONF_WOM_BLANKING_TIME = "blanking_time"
+CONF_WOM_PIN = "interrupt_pin"
+CONF_WOM_INITIAL_HIGH = "initial_high"
+
 DEPENDENCIES = ["i2c"]
 
 qmi8658_ns = cg.esphome_ns.namespace("qmi8658")
@@ -168,6 +174,15 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_GYROSCOPE_Y): gyro_schema,
             cv.Optional(CONF_GYROSCOPE_Z): gyro_schema,
             cv.Optional(CONF_TEMPERATURE): temperature_schema,
+            # Wake-on-Motion: chip self-monitors and only raises INT on motion
+            # above threshold. Mutually exclusive with the polling sensors —
+            # if you set wom: don't also set acceleration_x / gyroscope_y / etc.
+            cv.Optional(CONF_WOM): cv.Schema({
+                cv.Optional(CONF_WOM_THRESHOLD, default=50): cv.All(cv.int_range(min=1, max=255)),
+                cv.Optional(CONF_WOM_BLANKING_TIME, default=0x20): cv.All(cv.int_range(min=0, max=0x3F)),
+                cv.Optional(CONF_WOM_PIN, default=1): cv.one_of(1, 2),
+                cv.Optional(CONF_WOM_INITIAL_HIGH, default=True): cv.boolean,
+            }),
         }
     )
     .extend(cv.polling_component_schema("5s"))
@@ -234,3 +249,11 @@ async def to_code(config):
     if CONF_TEMPERATURE in config:
         sens = await sensor.new_sensor(config[CONF_TEMPERATURE])
         cg.add(var.set_temperature_sensor(sens))
+
+    if CONF_WOM in config:
+        wom = config[CONF_WOM]
+        cg.add(var.set_wom_enabled(True))
+        cg.add(var.set_wom_threshold(wom[CONF_WOM_THRESHOLD]))
+        cg.add(var.set_wom_blanking_time(wom[CONF_WOM_BLANKING_TIME]))
+        cg.add(var.set_wom_pin(wom[CONF_WOM_PIN]))
+        cg.add(var.set_wom_initial_high(wom[CONF_WOM_INITIAL_HIGH]))

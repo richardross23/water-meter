@@ -44,18 +44,6 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  - id: prev_accel_mag
-    type: float
-    initial_value: '1.0f'    # 1G, sensor at rest with Z up (qmi8658 reports in G)
-    restore_value: false
-  - id: vibration_score
-    type: float
-    initial_value: '0.0f'
-    restore_value: false
-  - id: vibration_peak_in_burst
-    type: float
-    initial_value: '0.0f'
-    restore_value: false
   - id: backlight_is_on
     type: bool
     initial_value: 'true'
@@ -109,10 +97,6 @@ globals:
   - id: shot_state
     type: uint8_t
     initial_value: '0'
-    restore_value: false
-  - id: pump_running
-    type: bool
-    initial_value: 'false'
     restore_value: false
   # Timestamps in millis().
   - id: shot_start_ms
@@ -269,43 +253,9 @@ wifi:
   # ap:/captive_portal removed to save flash. If WiFi creds change,
   # reflash via USB-C with secrets.yaml updated.
 
-# Live-tunable pump-detection thresholds. Adjust from the web UI at
+# Live-tunable thresholds. Adjust from the web UI at
 # http://coffee-tank.local/ without re-flashing.
 number:
-  - platform: template
-    name: "Pump Engage Threshold"
-    id: pump_engage_threshold
-    # Raw |delta| per IMU sample. Calibrated against Synchronika E61
-    # at 50Hz sampling — pump produces |delta| in the 0.0005-0.005G
-    # range; drawer slams produce 0.005+ peaks but only briefly.
-    min_value: 0.0001
-    max_value: 0.050
-    step: 0.0001
-    initial_value: 0.0005
-    optimistic: true
-    restore_value: true
-    mode: box
-  - platform: template
-    name: "Pump Disengage Threshold"
-    id: pump_disengage_threshold
-    min_value: 0.001
-    max_value: 0.050
-    step: 0.001
-    initial_value: 0.003
-    optimistic: true
-    restore_value: true
-    mode: box
-  - platform: template
-    name: "Pump Engage Count"
-    id: pump_sustain_cycles      # legacy id; field is now "samples-out-of-40"
-    min_value: 4
-    max_value: 40
-    step: 1
-    initial_value: 24          # 24 of last 40 samples (2s @ 20Hz) above threshold
-    optimistic: true
-    restore_value: true
-    mode: box
-
   - platform: template
     name: "Full Display Threshold (%)"
     id: full_display_threshold
@@ -464,7 +414,28 @@ light:
     restore_mode: ALWAYS_ON
     default_transition_length: 0s   # we drive transitions ourselves
 
-# Vibration-driven backlight loop.
+# Wake-on-Motion interrupt from the QMI8658.
+# Chip self-monitors at low-power 128Hz internally; raises this line
+# whenever accel delta exceeds the configured threshold (50mg by default).
+# Both edges count as "motion happened" — the line idles high, drops on
+# motion, then returns high after the blanking time.
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+    name: "QMI Motion"
+    id: qmi8658_motion
+    on_state:
+      - lambda: |-
+          // Either edge from the WoM line means motion just fired.
+          // Bump the idle timer so the display wakes / stays awake.
+          id(last_motion_ms) = millis();
+          ESP_LOGI("motion", "WoM edge (state=%d)", x);
+
+# State-machine + backlight loop.
 #
 # Algorithm: every 200ms read the accel magnitude, compare to the previous
 # sample, low-pass the absolute delta with an EMA (alpha=0.2 → ~1s settling).
@@ -569,54 +540,14 @@ interval:
             if (last == 0) return true;
             return (millis() - last) > 5000;
 
-  # IMU vibration loop @ 20 Hz — drives backlight wake AND pump detection.
-  # Was 50 Hz (20 ms) but I²C contention on bus_internal (shared with the
-  # touchscreen) caused stuck-bus reboots. 50 ms is comfortably below the
-  # 30 ms component budget and unties the IMU from the touch IRQ timing.
-  - interval: 50ms
+  # State-machine + backlight loop @ 5 Hz. Runs the things that aren't
+  # event-driven: shot finalize timer, DONE-display timer, BLE arming,
+  # backlight idle-off. Vibration-based wake is now event-driven via the
+  # qmi8658_motion binary_sensor below — no more polling on bus_internal.
+  - interval: 200ms
     then:
       - lambda: |-
-          // Threshold is in G (qmi8658 reports accel in G, not m/s²).
-          // Stationary noise floor is ~0.003 G; a tap or pump vibration
-          // produces |delta| in the 0.01–0.5 G range. 0.01 G threshold
-          // catches sustained vibration without false-triggering on
-          // sensor jitter.
-          const float THRESHOLD   = 0.01f;
-          const uint32_t IDLE_MS  = 5UL*60*1000;  // 5 minutes
-
-          float ax = id(accel_x).state;
-          float ay = id(accel_y).state;
-          float az = id(accel_z).state;
-          if (std::isnan(ax) || std::isnan(ay) || std::isnan(az)) return;
-
-          float mag = sqrtf(ax*ax + ay*ay + az*az);
-          float delta = fabsf(mag - id(prev_accel_mag));
-
-          // First-sample skip: prev_accel_mag is initialised to 1.0G
-          // but the actual resting orientation may not be exactly Z-up,
-          // so the very first delta can be inflated. Burn one sample.
-          static bool first_sample = true;
-          if (first_sample) {
-            first_sample = false;
-            id(prev_accel_mag) = mag;
-            return;
-          }
-          id(prev_accel_mag) = mag;
-
-          // EMA on the |delta| signal — sustained vibration accumulates,
-          // single bumps decay back below threshold within ~1 s.
-          id(vibration_score) = id(vibration_score) * 0.8f + delta * 0.2f;
-
-          // Track running peak for diagnostic; logged only on
-          // pump-state transitions, not every cycle.
-          if (id(vibration_score) > id(vibration_peak_in_burst)) {
-            id(vibration_peak_in_burst) = id(vibration_score);
-          }
-
-          if (id(vibration_score) > THRESHOLD) {
-            id(last_motion_ms) = millis();
-          }
-
+          const uint32_t IDLE_MS = 5UL*60*1000;  // 5 minutes
           uint32_t since = millis() - id(last_motion_ms);
           // Display stays on while a shot is active or being shown (states 1-4).
           // When a shot ends (DONE branch below) we also bump last_motion_ms
@@ -625,8 +556,7 @@ interval:
 
           if (want_on != id(backlight_is_on)) {
             id(backlight_is_on) = want_on;
-            ESP_LOGI("backlight", "state=%s vibration_score=%.4f",
-                     want_on ? "ON" : "OFF", id(vibration_score));
+            ESP_LOGI("backlight", "state=%s", want_on ? "ON" : "OFF");
             auto call = id(back_light).turn_on();
             call.set_state(want_on);
             call.set_transition_length(want_on ? 200u : 1500u);
@@ -634,70 +564,16 @@ interval:
               call.set_brightness(id(user_brightness_dim) ? 0.3f : 1.0f);
             }
             call.perform();
-            // BLE state is NOT tied to backlight — kitchen vibration
-            // shouldn't keep the scale paired and draining battery.
-            // BLE follows last_acaia_activity_ms (below).
           }
 
-          // ---- BLE always armed ----
-          // Rule: keep BLE client ready to connect at all times. An armed but
-          // unconnected BLE client costs the scale ZERO battery (no link to
-          // drain), so there's no reason to disable it based on display
-          // state. When the Lunar advertises, we connect within seconds —
-          // critical so a shot poured the instant the user walks up isn't
-          // missed because we were "waking up." Display sleep is now fully
-          // independent of BLE state.
-          //
-          // Earlier rule (BLE-follows-display) was too aggressive: it created
-          // a recovery window where the user would walk to the machine,
-          // pour, and hit nothing because BLE hadn't re-armed yet.
+          // BLE always armed — scale costs zero battery while we're not
+          // actually paired, so no reason to ever turn this off.
           bool ble_should_be_on = true;
           if (ble_should_be_on != id(ble_currently_enabled)) {
             id(ble_currently_enabled) = ble_should_be_on;
             id(lunar_ble).set_enabled(ble_should_be_on);
             ESP_LOGI("ble", "lunar BLE %s",
                      ble_should_be_on ? "enabled" : "disabled");
-          }
-
-          // ---- Pump detection: 100-sample sustained-percentage window ----
-          // The signal-vs-noise truth:
-          //   pump  = sustained periodic vibration; raw |delta| > floor
-          //           on the vast majority of samples for many seconds
-          //   drawer/footstep = sharp transient; raw |delta| spikes for
-          //           a handful of samples then DECAYS. Total time above
-          //           floor: under 1 second.
-          // At 20 Hz (50ms cycle) a 40-sample window is exactly 2s.
-          // Pump fills ~70-90% of those slots; a drawer fills <30%.
-          // Engage at 60%, disengage at 20% — with a 30% margin between
-          // them (hysteresis) AND a 30% margin from the worst noise.
-          float v_thresh = id(pump_engage_threshold).state;
-          static const uint8_t WIN_PUMP = 40;
-          static uint8_t pump_hist[WIN_PUMP] = {0};
-          static uint8_t pump_idx = 0;
-          pump_hist[pump_idx] = (delta > v_thresh) ? 1 : 0;
-          pump_idx = (pump_idx + 1) % WIN_PUMP;
-
-          uint16_t above_count = 0;
-          for (uint8_t i = 0; i < WIN_PUMP; i++) above_count += pump_hist[i];
-
-          uint16_t engage_count    = (uint16_t) id(pump_sustain_cycles).state;
-          uint16_t disengage_count = engage_count / 3;  // hysteresis: 1/3 of engage
-
-          bool was_on = id(pump_running);
-          bool pump_on = was_on ? (above_count > disengage_count)
-                                : (above_count >= engage_count);
-
-          if (pump_on != was_on) {
-            id(pump_running) = pump_on;
-            uint32_t now = millis();
-            if (pump_on) {
-              id(pump_on_ms) = now;
-              ESP_LOGI("pump", "ON  count=%u/%u v_thresh=%.4f",
-                       above_count, WIN_PUMP, v_thresh);
-            } else {
-              ESP_LOGI("pump", "OFF count=%u/%u",
-                       above_count, WIN_PUMP);
-            }
           }
 
           // ---- Scale-driven shot-end timer ----
@@ -913,27 +789,25 @@ text_sensor:
       }
 
 sensor:
-  # 6-axis IMU on the internal I²C bus — used for vibration-based
-  # backlight wake.
+  # 6-axis IMU on the internal I²C bus — Wake-on-Motion mode only.
+  # Chip configures itself once at boot, then watches the accelerometer
+  # in silicon at low power. INT1 (wired to GPIO4) raises whenever motion
+  # exceeds threshold. Zero I²C traffic during steady-state — eliminates
+  # the bus contention with the touchscreen that caused our previous
+  # task-watchdog and panic-abort reboots.
   - platform: qmi8658
     i2c_id: bus_internal
     address: 0x6B
-    # 20 Hz sampling — was 50 Hz but bus_internal contention caused
-    # I²C stuck-bus → watchdog reboots. Drawer ringdown still decays
-    # well within our 2-second sustain window; pump vibration still
-    # fills the window trivially. See pump-detection lambda for the
-    # algorithm.
-    update_interval: 50ms
+    update_interval: never        # WoM mode: no polling
     acceleration_range: 4G
-    acceleration_x:
-      id: accel_x
-      internal: true
-    acceleration_y:
-      id: accel_y
-      internal: true
-    acceleration_z:
-      id: accel_z
-      internal: true
+    # Note: don't set interrupt_pin_1 here — the GPIO is managed by the
+    # binary_sensor below (qmi8658_motion). The wom block's interrupt_pin
+    # tells the chip which of ITS pins to use (INT1 = GPIO4 on this board).
+    wom:
+      threshold: 50               # mg; ~50mg = light tap, well above ambient noise
+      blanking_time: 0x20         # samples to ignore after fire (debounce)
+      interrupt_pin: 1            # use chip's INT1 (wired to ESP GPIO4)
+      initial_high: true          # idle high, goes low on motion
 
   - platform: vl53l1x_sensor
     i2c_id: bus_external
