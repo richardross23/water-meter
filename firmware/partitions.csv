@@ -1,0 +1,13 @@
+# Custom partition layout for the ESP32-S3R2 (4 MB flash).
+# Bumps each OTA slot from 1.75 MB → 1.94 MB by reclaiming the last
+# 384 KB of flash that the default Arduino-ESP32 layout leaves unused.
+# Keeps the ESPHome-required eeprom partition (used for restore_value
+# preferences on number entities and similar).
+#
+# Name,    Type, SubType,  Offset,    Size,
+nvs,       data, nvs,      0x9000,    0x5000,
+otadata,   data, ota,      0xE000,    0x2000,
+app0,      app,  ota_0,    0x10000,   0x1F0000,
+app1,      app,  ota_1,    0x200000,  0x1F0000,
+eeprom,    data, 0x99,     0x3F0000,  0x1000,
+spiffs,    data, spiffs,   0x3F1000,  0xF000,

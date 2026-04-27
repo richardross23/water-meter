@@ -14,7 +14,15 @@ esphome:
   name: $devicename
   friendly_name: $friendname
   platformio_options:
-    board_build.flash_mode: dio   # required by the SensorLib QMI8658 backend
+    board_build.flash_mode: dio       # required by the SensorLib QMI8658 backend
+    # Custom partition layout — gives ~200 KB more app space per OTA slot
+    # (reclaims unused flash at the chip's tail). Bypassing ESPHome's
+    # esp32: partitions: config because under Arduino, ESPHome rewrites
+    # the auto-generated partitions.csv on every compile and PlatformIO
+    # ends up using that. An absolute path here side-steps the bug.
+    # Adjust the path if you fork — relative paths are resolved by
+    # PlatformIO from .esphome/build/<device>/.
+    board_build.partitions: ${PROJECT_DIR}/../../../partitions.csv
   on_boot:
     priority: -100
     then:
@@ -204,6 +212,11 @@ web_server:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+
+# mDNS disabled to save ~24 KB flash. Reach the device by IP — bookmark
+# the address shown by your DHCP server or set a router-side reservation.
+mdns:
+  disabled: true
 
 # Live-tunable thresholds (web UI: http://coffee-tank.local/).
 number:
