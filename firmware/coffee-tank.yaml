@@ -465,27 +465,13 @@ interval:
             static char buf[16];
             if (s == 0) {
               if (id(tank_pct_is_full)) snprintf(buf, sizeof(buf), "FULL");
-              else snprintf(buf, sizeof(buf), "%.0f", id(animated_pct));
+              else snprintf(buf, sizeof(buf), "%.0f%%", id(animated_pct));
             } else if (s == 4) {
-              snprintf(buf, sizeof(buf), "%.1f", id(final_shot_weight_g));
+              snprintf(buf, sizeof(buf), "%.1fg", id(final_shot_weight_g));
             } else {
-              snprintf(buf, sizeof(buf), "%.1f", id(current_weight_g));
+              snprintf(buf, sizeof(buf), "%.1fg", id(current_weight_g));
             }
             return buf;
-      - lvgl.label.update:
-          id: unit_pct_label
-          text: !lambda |-
-            return std::string((id(shot_state) == 0 && !id(tank_pct_is_full)) ? "%" : "");
-          hidden: !lambda |-
-            return !(id(shot_state) == 0 && !id(tank_pct_is_full));
-      - lvgl.label.update:
-          id: unit_g_label
-          text: !lambda |-
-            uint8_t s = id(shot_state);
-            return std::string((s == 2 || s == 3 || s == 4) ? "g" : "");
-          hidden: !lambda |-
-            uint8_t s = id(shot_state);
-            return !(s == 2 || s == 3 || s == 4);
       - lvgl.widget.update:
           id: water_arc
           indicator:
@@ -763,13 +749,6 @@ font:
     id: font_small
     size: 22
     glyphs: "0123456789 .~%/EFILRUaefghilnoprstu"
-  # Medium-size suffix for the 'g' unit on the headline — sits between
-  # font_huge (64) and font_small (22) so the unit is legible without
-  # competing visually with the digits.
-  - file: "gfonts://Inter@200"
-    id: font_med
-    size: 32
-    glyphs: "g"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"
@@ -882,9 +861,8 @@ lvgl:
               bg_opa: TRANSP
               border_opa: TRANSP
               pad_all: 0
-        # Headline number: tank %, live shot grams, or final grams.
-        # The unit suffix is on a separate smaller label — keeps the digits
-        # visually dominant.
+        # Headline number with unit suffix in the same label — keeps "%"
+        # tight against the digit the way you'd write it by hand.
         - label:
             id: pct_label
             align: CENTER
@@ -892,32 +870,6 @@ lvgl:
             text: "--"
             text_font: font_huge
             text_color: col_text
-        # Suffix for the % unit (IDLE state) — full headline size to match
-        # the digits, the way you'd write "85%" by hand.
-        - label:
-            id: unit_pct_label
-            align_to:
-              id: pct_label
-              align: OUT_RIGHT_BOTTOM
-              x: 0
-              y: 0
-            text: ""
-            text_font: font_huge
-            text_color: col_text
-            hidden: true
-        # Suffix for the g unit (shot states) — half-size so the digits
-        # carry visual weight rather than the unit.
-        - label:
-            id: unit_g_label
-            align_to:
-              id: pct_label
-              align: OUT_RIGHT_BOTTOM
-              x: 2
-              y: -10
-            text: ""
-            text_font: font_med
-            text_color: col_subtle
-            hidden: true
         # Subtitle: tank state ("~70 shots", "REFILL"), or live shot
         # stats during EXTRACTING (seconds + flow), or final duration
         # during DONE.
@@ -996,6 +948,91 @@ lvgl:
             text_font: font_diag
             text_color: col_subtle
 
+    # Third page — recovery actions for stuck states.
+    - id: page_actions
+      width: 240
+      height: 240
+      bg_color: col_bg
+      bg_opa: COVER
+      widgets:
+        - label:
+            align: CENTER
+            y: -85
+            text: "ACTIONS"
+            text_font: font_diag
+            text_color: col_subtle
+        # Reconnect BLE — quickest fix for a stuck-on-amber bluetooth dot.
+        - button:
+            align: CENTER
+            y: -25
+            width: 180
+            height: 50
+            radius: 25
+            bg_color: 0x18182A
+            border_color: col_subtle
+            border_width: 1
+            on_click:
+              - lvgl.label.update:
+                  id: action_status
+                  text: "Disconnecting..."
+                  text_color: col_amber
+              - lambda: |-
+                  ESP_LOGI("action", "BLE reconnect requested");
+                  id(lunar_ble).set_enabled(false);
+              - delay: 500ms
+              - lvgl.label.update:
+                  id: action_status
+                  text: "Reconnecting..."
+              - lambda: 'id(lunar_ble).set_enabled(true);'
+              - delay: 3s
+              - lvgl.label.update:
+                  id: action_status
+                  text: "Done"
+                  text_color: col_green
+              - delay: 2s
+              - lvgl.label.update:
+                  id: action_status
+                  text: ""
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "Reconnect BLE"
+                  text_font: font_diag
+                  text_color: col_text
+        # Full device restart — last resort.
+        - button:
+            align: CENTER
+            y: 45
+            width: 180
+            height: 50
+            radius: 25
+            bg_color: 0x2A1818
+            border_color: col_red
+            border_width: 1
+            on_click:
+              - lvgl.label.update:
+                  id: action_status
+                  text: "Restarting..."
+                  text_color: col_red
+              - delay: 200ms
+              - lambda: |-
+                  ESP_LOGI("action", "restart requested");
+                  App.safe_reboot();
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "Restart"
+                  text_font: font_diag
+                  text_color: col_red
+        # Status feedback line that pulses through Disconnecting → Reconnecting → Done.
+        - label:
+            id: action_status
+            align: CENTER
+            y: 95
+            text: ""
+            text_font: font_diag
+            text_color: col_subtle
+
 # Vendored components live in firmware/components/.
 external_components:
   - source: github://m5k10/vl53l1x_sensor
@@ -1054,7 +1091,7 @@ sensor:
     id: tank_distance
     update_interval: 100ms
     distance_mode: LONG
-    on_value:
+    on_raw_value:
       - lambda: 'id(last_laser_publish_ms) = millis();'
 
   # Display-friendly mirrors. The raw sensors keep SI units (m, kg)
