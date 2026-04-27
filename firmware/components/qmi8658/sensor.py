@@ -192,21 +192,13 @@ CONFIG_SCHEMA = cv.All(
 
 async def to_code(config):
     if core.CORE.using_arduino:
-        # Needed for SensorLib to compile, even if not directly used here.
-        # Upstream pinned SPI to 3.1.3 which doesn't exist in PlatformIO's
-        # registry for darwin_arm64; the Arduino-ESP32 framework already
-        # bundles SPI, so we don't request a specific version.
+        # SensorLib needs SPI.h even though we don't use SPI here. Upstream
+        # pins SPI@3.1.3 which doesn't exist in PlatformIO's darwin_arm64
+        # registry — the Arduino-ESP32 framework already bundles SPI, so
+        # we just include it without requesting a version.
         cg.add_global(cg.RawStatement("#include <SPI.h>"))
-    elif core.CORE.using_esp_idf:
-        pass
-        # SensorLib has the option to pass i2c_handle to its initialization in ESP-IDF
-        # cg.add_define("CONFIG_SENSORLIB_ESP_IDF_NEW_API")
 
-    cg.add_library(
-        "SensorLib",
-        "0.3.4",  # Use "None" for latest
-        None,
-    )
+    cg.add_library("SensorLib", "0.3.4", None)
 
     var = cg.new_Pvariable(config[CONF_ID])
 

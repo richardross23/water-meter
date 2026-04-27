@@ -34,7 +34,6 @@ namespace esphome {
             }
 
             void handleMessage(AcaiaMessage message) {
-                //ESP_LOGD("ACAIA", "Handling message");
                 if (message.has_weight) {
                     weightHistory.emplace_back(message.timestamp, message.weight);
 

@@ -109,9 +109,7 @@ namespace esphome {
                             ESP_LOGW(TAG, "esp_ble_gattc_write_char_descr error, status=%d", status);
                         }
 
-//                        this->node_state = espbt::ClientState::ESTABLISHED;
                         ident();
-//                        vTaskDelay(pdMS_TO_TICKS(100));
                         notificationRequest();
                         last_heartbeat = esp_timer_get_time();
                         break;
@@ -306,30 +304,6 @@ namespace esphome {
         protected:
             void sendMessageToHandlers(AcaiaMessage message) {
                 this->on_message_callback_.call(message);
-/*
-                switch(message.type) {
-                    case weight:
-                        ESP_LOGI(TAG, "Weight: %.2f", message.weight);
-                        break;
-                    case timer:
-                        ESP_LOGI(TAG, "Time: %.2f", message.time);
-                        break;
-                    case heartbeat:
-                        if (message.has_weight) {
-                            ESP_LOGI(TAG, "Heartbeat, weight: %.2f", message.weight);
-                        } else {
-                            ESP_LOGI(TAG, "Heartbeat, time: %.2f", message.time);
-                        }
-                        break;
-                    case tare_start_stop_reset:
-                        if (message.has_weight && message.has_time) {
-                            ESP_LOGI(TAG, "Button %x, weight: %.2f, time: %.2f", message.button, message.weight, message.time);
-                        } else if (message.has_weight) {
-                            ESP_LOGI(TAG, "Button %x, weight: %.2f", message.button, message.weight);
-                        } else {
-                            ESP_LOGI(TAG, "Button %x, time: %.2f", message.button, message.time);
-                        }
-                }*/
             }
 
             float decodeWeight(uint16_t raw, uint8_t unit, uint8_t signifier) {

@@ -2,15 +2,8 @@
 
 #include "esphome/core/log.h"
 #include "esphome/components/i2c/i2c_bus_esp_idf.h"
-
-// #include <Arduino.h>
-// #include <Wire.h>
-#include "SensorQMI8658.hpp"                    
+#include "SensorQMI8658.hpp"
 #include <cmath>
-
-/* Shoudl not be needed anymore, but keep in case explicit pins are needed */
-// #define I2C_SDA       11
-// #define I2C_SCL       12
 
 namespace esphome {
 namespace qmi8658 {
@@ -19,26 +12,15 @@ static const char *TAG = "qmi8658";
 
 void QMI8658Component::setup() {
 #if defined(ARDUINO)
-    /* Use explicit pins */ 
-    // if (!qmi8658.begin(Wire, QMI8658_L_SLAVE_ADDRESS, I2C_SDA, I2C_SCL)) {
     if (!qmi8658.begin(Wire, QMI8658_L_SLAVE_ADDRESS)) {
         ESP_LOGE(TAG, "Failed to find QMI8658 - check your wiring!");
     }
 #elif defined(ESP_PLATFORM)
     i2c::IDFI2CBus *idf_bus = static_cast<i2c::IDFI2CBus*>(this->bus_);
-// #ifdef CONFIG_SENSORLIB_ESP_IDF_NEW_API
-//     /* New API syntax, define CONFIG_SENSORLIB_ESP_IDF_NEW_API */
-//     if (!qmi8658.begin(idf_bus->bus_, QMI8658_L_SLAVE_ADDRESS) {
-//         ESP_LOGE(TAG, "Failed to find QMI8658 - check your wiring!");
-//     }
-// #else
-    /* Use explicit pins */ 
-    // if (!qmi8658.begin((i2c_port_t)(idf_bus->get_port()), QMI8658_L_SLAVE_ADDRESS, I2C_SDA, I2C_SCL)) {
     if (!qmi8658.begin((i2c_port_t)(idf_bus->get_port()), QMI8658_L_SLAVE_ADDRESS)) {
         ESP_LOGE(TAG, "Failed to find QMI8658 - check your wiring!");
     }
-// #endif  //CONFIG_SENSORLIB_ESP_IDF_NEW_API
-#endif  // PLATFORM
+#endif
 
     ESP_LOGI(TAG, "Device ID: %x",qmi8658.getChipID());
 
