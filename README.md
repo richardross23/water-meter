@@ -12,22 +12,36 @@ and flow rate, publishing them to MQTT for live and historical graphing.
 ## What it does
 
 - **Tank dial.** Round 240×240 LCD shows water % via a smooth Apple-watch
-  arc. Bands shift colour from green → amber → orange → red as level
-  drops. Below 15 % the dial says `REFILL`. At full it just says `FULL`.
-- **Auto-wake.** Display sleeps after 5 min of no activity; wakes on a
-  finger tap (touch or vibration via the on-board IMU's wake-on-motion)
-  or when the Acaia advertises (i.e. you turn the scale on).
+  arc in Inter typography. Bands shift colour from green → amber → orange
+  → red as level drops. Below 15 % the dial says `REFILL`. At full it
+  just says `FULL`.
+- **Status icon row.** Four Material Symbols glyphs across the top —
+  WiFi, MQTT broker, laser sensor, scale (Bluetooth) — coloured by state
+  (green = healthy, blue = scale actively transmitting, amber = stale,
+  red = failed, gray = not seen). At-a-glance health check.
 - **Live shot tracking.** When weight rises in espresso range it auto-
-  detects a shot start, displays grams + elapsed seconds during the
-  pour, holds the final reading for 60 s after, and discards anything
-  that looks like a cup placement or a tare bump.
+  detects a shot start, displays grams + elapsed seconds + flow rate
+  during the pour, holds the final reading for 60 s after (with average
+  flow), and discards anything that looks like a cup placement or a tare
+  bump. The Acaia's `on_tare` event aborts cleanly mid-shot.
+- **Shot-progress arc.** During a shot the dial repurposes from tank-%
+  to weight-progress on a 0-50 g scale (40 g target = 80 % fill = the
+  amber band). Glance at the dial, see how close you are to target.
+- **Diagnostics page.** Swipe left from the dial to a text-only page
+  with WiFi RSSI, IP, MQTT state, raw tank distance, scale weight + age,
+  uptime, free heap, last reset reason. JetBrains Mono font.
+- **Actions page.** Swipe again to recovery controls — Reconnect BLE
+  button (toggles `lunar_ble` enable, fixes a stuck-on-amber bluetooth
+  dot without a full reboot) and Restart button. Status feedback while
+  actions run.
+- **Auto-wake.** Display sleeps after 5 min of no activity; wakes on
+  finger tap, vibration (IMU Wake-on-Motion via INT1), or when the
+  Acaia advertises (i.e. you turn the scale on).
 - **MQTT telemetry.** Every shot publishes start / per-sample / end JSON
-  to a local Mosquitto broker. A separate repo ([coffee-shots] —
-  link TBD) renders the live curve in a browser and stores per-shot
-  history.
-- **Web UI.** `http://coffee-tank.local/` for live state, threshold
-  tuning, and reset-reason monitoring. No reflash needed for routine
-  tuning.
+  to a local Mosquitto broker. A separate repo renders the live curve
+  in a browser and stores per-shot history.
+- **Web UI.** Live state, threshold tuning, reset-reason monitoring at
+  the device's IP — no mDNS, no reflash needed for routine tuning.
 
 ## Hardware
 
@@ -63,11 +77,13 @@ brew install esphome
 # or
 pipx install esphome
 
-# 4. Flash (USB the first time, then OTA)
+# 4. Flash (USB the first time so the bootloader + custom partition
+#    table land. Subsequent updates go OTA.)
 esphome run firmware/coffee-tank.yaml --device /dev/cu.usbmodem<XXX>
 
-# 5. Reach the web UI
-open http://coffee-tank.local/
+# 5. Reach the web UI by the device's IP. mDNS is disabled to save
+#    flash; check your DHCP server or set a router-side reservation.
+open http://192.168.X.Y/
 ```
 
 After first boot, calibrate the tank — see [`docs/calibration.md`](docs/calibration.md).

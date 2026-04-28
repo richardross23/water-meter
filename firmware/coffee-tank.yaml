@@ -153,6 +153,13 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  # Last valid distance from the buffer (mm). Driven by the tank_pct
+  # MAX-of-buffer logic so the diagnostic page can show a real distance
+  # even when the live tank_distance.state is NaN (brim-full dead zone).
+  - id: last_valid_distance_mm
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
 
 # Long-press timer. Armed on touch-down, cancelled on lift before 1.5 s.
 # If it survives the delay, the user is still holding → fire the action.
@@ -679,10 +686,15 @@ interval:
           id: diag_tank
           text: !lambda |-
             static char buf[32];
-            float d_m = id(tank_distance).state;
             float pct = id(tank_pct).state;
-            if (std::isnan(d_m)) snprintf(buf, sizeof(buf), "Tank   --   %.0f%%", pct);
-            else                 snprintf(buf, sizeof(buf), "Tank   %.0fmm  %.0f%%", d_m * 1000.0f, pct);
+            float d_mm = id(last_valid_distance_mm);
+            if (d_mm > 0.0f) {
+              snprintf(buf, sizeof(buf), "Tank   %.0fmm  %.0f%%", d_mm, pct);
+            } else if (id(tank_pct_is_full)) {
+              snprintf(buf, sizeof(buf), "Tank   brim   %.0f%%", pct);
+            } else {
+              snprintf(buf, sizeof(buf), "Tank   --   %.0f%%", pct);
+            }
             return buf;
       - lvgl.label.update:
           id: diag_scale
@@ -1170,6 +1182,10 @@ sensor:
           if (buf[i] > max_dist) max_dist = buf[i];
         }
       }
+
+      // Cache the buffer's max for the diagnostic page (the 'live'
+      // tank_distance.state can be NaN at any moment in the dead zone).
+      if (valid_count > 0) id(last_valid_distance_mm) = max_dist;
 
       // All-NaN buffer = sensor in total dead zone (water at brim) → FULL.
       float pct = (valid_count == 0) ? 100.0f : calibrated_pct(max_dist);

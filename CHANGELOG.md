@@ -2,6 +2,50 @@
 
 Reverse-chronological. Dates are local (Australia/Sydney).
 
+## 2026-04-28
+
+- **UI overhaul — three-page swipeable interface.**
+  - **Status icon row** at the top of the dial: WiFi, MQTT broker, laser
+    sensor (lightning-bolt), Acaia scale (bluetooth). Material Symbols
+    glyphs, coloured by state. At-a-glance health check.
+  - **Diagnostics page** (swipe left): RSSI, IP, broker state, raw tank
+    distance, scale weight + age, uptime, free heap, last reset reason.
+    1 Hz update.
+  - **Actions page** (swipe again): Reconnect BLE (toggles `lunar_ble`
+    enable for stuck-on-amber recovery without rebooting) and Restart
+    (full `App.safe_reboot`). Status feedback below the buttons walks
+    the user through the action progress.
+- **Shot-progress arc.** During a shot the dial repurposes from tank-%
+  to weight-progress on a 0-50 g scale (40 g target = 80 % fill, >45 g
+  red). Same widget, two modes — visual feedback on whether the pour is
+  on track without needing a chart widget.
+- **Average flow rate on DONE summary.** Final subtitle now reads
+  `27.4s  1.3g/s` instead of just duration.
+- **Shot duration backdated.** `shot_start_ms` is now set to the
+  earliest weight rise above 0.2 g that led to a confirmed shot, so
+  reported duration matches what the dashboard sees via its rolling-
+  buffer prepend instead of starting at the 3-rise sustain trigger ~1-3 s
+  later.
+- **Tank diagnostic distance** now reads from the buffer's last valid
+  max-distance (not the live `tank_distance.state` which is NaN in the
+  dead zone). Brim-full tank shows `Tank   brim   100%` instead of dashes.
+- **Visual refresh.** Inter typography (Inter@200 for the headline,
+  Inter@400 for subtitles), JetBrains Mono on the diagnostics page,
+  refined palette (emerald/saffron/coral/crimson) replacing Material
+  primary colours, soft glow around the active arc indicator, black
+  inactive track for high contrast.
+- **Touch swipe gesture detection.** New `on_update` capture of last
+  touch X coordinate, `on_release` computes dx and triggers
+  `lvgl.page.next` / `lvgl.page.previous` on horizontal travel >60 px.
+  Falls through to tap/double-tap if not a swipe.
+- **Reliability tweaks.** Laser icon health based on sensor publishing
+  (any value, NaN included) rather than valid range — brim-full no
+  longer triggers a false red. Scale icon uses a 30 s freshness window
+  (was 5 s) to accommodate the Lunar's quiet-on-static behaviour.
+- **Custom partition table** lifts each OTA slot from 1.75 → 1.94 MB
+  by reclaiming unused flash at the chip's tail. ~225 KB more headroom.
+- **mDNS disabled** to save ~24 KB. Reach the device by IP.
+
 ## 2026-04-27
 
 - **QMI8658 Wake-on-Motion mode.** IMU now self-monitors accel in
