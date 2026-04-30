@@ -25,7 +25,6 @@ fiddling required.
 |---|---|
 | `sensor.tank_percent_full` | Dial value (0–100; pegs at 100 in FULL state) |
 | `sensor.tank_distance_mm` | Raw VL53L1X reading post-filter |
-| `sensor.shots_remaining` | Estimated double-shots left in the tank |
 | `sensor.scale_weight_g` | Live Acaia weight in grams |
 | `sensor.scale_flow` | Live flow rate from Acaia in g/s |
 | `binary_sensor.qmi_motion` | Wake-on-Motion line state |
@@ -89,7 +88,6 @@ cards:
     title: Coffee tank
     entities:
       - sensor.tank_distance_mm
-      - sensor.shots_remaining
       - sensor.scale_weight_g
       - sensor.scale_flow
       - light.display_backlight

@@ -4,8 +4,6 @@ substitutions:
   # External I²C bus (VL53L1X laser ToF). Avoid GPIO5/6/7/13 (CST816 touch + internal bus).
   sda_pin: GPIO15
   scl_pin: GPIO16
-  # Estimated full-tank shot count. Tank size dependent — Synchronika is 2.8L.
-  shots_per_full_tank: "70"
   # Acaia Lunar 2021 MAC address. To find: power on the scale and watch
   # logs for `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`.
   acaia_mac: "60:8A:10:38:5A:77"
@@ -28,6 +26,46 @@ esphome:
     then:
       # Stamp boot time as motion so the screen stays on for the first idle window.
       - lambda: 'id(last_motion_ms) = millis();'
+      # Configure the LIS3DH external accelerometer (PiicoDev daisy-chain
+      # at 0x19) for pump-vibration detection. Direct-mounted under the
+      # espresso machine near the rotary pump, so kitchen noise is rejected
+      # by physical decoupling and what's left is real pump activity.
+      #
+      # Register choices for a rotary pump (motor + vane head, signature
+      # 100-300 Hz blade-pass + harmonics, low absolute amplitude):
+      #   CTRL_REG1 (0x20) = 0x77   ODR=400 Hz, all axes enabled, normal mode
+      #   CTRL_REG2 (0x21) = 0x28   HPM=00 (normal, reset on REFERENCE
+      #                              read), HPCF=10 (cutoff = ODR/9 ≈
+      #                              44 Hz at 400 Hz ODR), FDS=1 (HPF
+      #                              applied to output data).
+      #                              Hardware-level rejection of footstep /
+      #                              floor-thump frequencies before we ever
+      #                              see them.
+      #   CTRL_REG4 (0x23) = 0x88   BDU=1, FS=00 (±2 g full scale), HR=1
+      #                              (12-bit high-resolution mode, 1 mg/LSB)
+      # Ignore-failures so a missing accelerometer doesn't brick boot.
+      - lambda: |-
+          ESP_LOGI("lis3dh", "configuring at 0x19 on bus_external");
+          auto bus = id(bus_external);
+          // CTRL_REG1 = 0x77 — ODR=400 Hz, all axes, normal-power.
+          uint8_t cr1[] = {0x20, 0x77};
+          bus->write(0x19, cr1, 2);
+          // CTRL_REG2 = 0x28 — HPM=00, HPCF=10 (~44 Hz cutoff at 400 Hz
+          // ODR), FDS=1 (apply HPF to output data registers).
+          uint8_t cr2[] = {0x21, 0x28};
+          bus->write(0x19, cr2, 2);
+          // CTRL_REG4 = 0x88 — BDU=1, ±2 g, HR=12-bit (1 mg/LSB).
+          uint8_t cr4[] = {0x23, 0x88};
+          bus->write(0x19, cr4, 2);
+          // Read REFERENCE (0x26) once to zero the HPF.
+          uint8_t reg_ref = 0x26, ref_byte = 0;
+          bus->write(0x19, &reg_ref, 1, false);
+          bus->read(0x19, &ref_byte, 1);
+          // WHO_AM_I sanity check — should read 0x33.
+          uint8_t reg_who = 0x0F, whoami = 0;
+          bus->write(0x19, &reg_who, 1, false);
+          bus->read(0x19, &whoami, 1);
+          ESP_LOGI("lis3dh", "WHO_AM_I=0x%02X (expect 0x33)", whoami);
 
 # Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
@@ -49,10 +87,6 @@ globals:
   - id: animated_pct
     type: float
     initial_value: '100.0f'
-    restore_value: false
-  - id: animated_shots
-    type: float
-    initial_value: '70.0f'
     restore_value: false
   - id: tank_pct_is_full
     type: bool
@@ -100,6 +134,22 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  # LIS3DH-driven pump detection. Set on engage transition so the
+  # shot-start logic can backdate preinfusion to "pump came on at T".
+  - id: pump_running
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+  - id: pump_on_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Latest accelerometer magnitude (g), HPF'd. Read by a template sensor
+  # so the web UI shows a live numeric value during tuning.
+  - id: latest_pump_mag
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
   - id: shot_end_display_until_ms
     type: uint32_t
     initial_value: '0'
@@ -129,6 +179,18 @@ globals:
     type: float
     initial_value: '100.0f'
     restore_value: false
+
+  # Last shot summary, persisted to flash so the subtitle ("36g 28s")
+  # survives reboots — including the watchdog auto-reboot, OTA flashes,
+  # and overnight power blips. 0.0 sentinel means "no shot recorded".
+  - id: last_shot_weight_g_persist
+    type: float
+    initial_value: '0.0f'
+    restore_value: true
+  - id: last_shot_duration_s_persist
+    type: float
+    initial_value: '0.0f'
+    restore_value: true
 
   # BLE / scale presence
   - id: last_acaia_activity_ms
@@ -209,13 +271,18 @@ ota:
 
 # MQTT — real-time shot telemetry to a Mosquitto broker on the LAN.
 # Reconnect is silent retry; the device runs fully without a broker.
+#
+# No topic_prefix: we publish only the topics we actually use, and only
+# at controlled rates. ESPHome's default behaviour with a topic_prefix
+# is to auto-publish every sensor's state on every change, which under
+# WiFi/broker stalls produces multi-second main-loop blocks that drop
+# BLE callbacks. Explicit beats implicit here.
 mqtt:
   id: mqtt_client
   broker: !secret mqtt_broker
   port: 1883
   client_id: coffee-tank
   discovery: false               # HA uses the native API, not MQTT discovery
-  topic_prefix: coffee/device
   birth_message:
     topic: coffee/device/state
     payload: online
@@ -257,6 +324,38 @@ number:
     max_value: 99
     step: 1
     initial_value: 85   # above this, dial shows FULL with the full green ring
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  # Pump-detection threshold: hardware-HPF'd accel magnitude in g. The
+  # LIS3DH reports the band-pass-filtered (≥ ~44 Hz) signal, so static
+  # gravity is removed and we read AC vibration only. Rotary pump
+  # produces ~0.005-0.05 g sustained; floor footsteps below the HPF
+  # cutoff are physically rejected. Live-tune via the web UI against
+  # observed numbers — initial value is a guess.
+  - platform: template
+    name: "Pump Threshold"
+    id: pump_threshold
+    unit_of_measurement: "g"
+    min_value: 0.0005
+    max_value: 0.1
+    step: 0.0005
+    initial_value: 0.005
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  # "Engage" sample count out of the 50-sample / 1 s sliding window.
+  # Pump fills almost any reasonable window once threshold is crossed;
+  # transients fill only a handful. Hysteresis disengage is engage / 3.
+  - platform: template
+    name: "Pump Engage Count"
+    id: pump_engage_count
+    min_value: 5
+    max_value: 50
+    step: 1
+    initial_value: 30
     optimistic: true
     restore_value: true
     mode: box
@@ -435,20 +534,24 @@ binary_sensor:
           id(last_motion_ms) = millis();
           ESP_LOGI("motion", "WoM edge (state=%d)", x);
 
+  # Pump-running flag, mirrored from the global so it shows in web UI /
+  # diagnostics page. Driven by the LIS3DH detection lambda below.
+  - platform: template
+    name: "Pump Running"
+    id: pump_running_bs
+    lambda: 'return id(pump_running);'
+
 interval:
   # 20 Hz animation tick — eases displayed values toward the sensor states.
   - interval: 50ms
     then:
       - lambda: |-
-          // Easing factor 0.10 ≈ 1 s settling — smooth dial against
-          // sensor jitter and the 31-sample input filter.
+          // Easing 0.04 ≈ 1.2 s time constant (~6 s to settle). Smooth
+          // enough to ride out float bob on the water surface without
+          // making the dial feel laggy when you actually refill.
           float target_p = id(tank_pct).state;
-          float target_s = id(shots_remaining).state;
           if (!std::isnan(target_p)) {
-            id(animated_pct) += (target_p - id(animated_pct)) * 0.10f;
-          }
-          if (!std::isnan(target_s)) {
-            id(animated_shots) += (target_s - id(animated_shots)) * 0.10f;
+            id(animated_pct) += (target_p - id(animated_pct)) * 0.04f;
           }
       - lvgl.arc.update:
           id: water_arc
@@ -496,21 +599,38 @@ interval:
               if (p >= 50.0f) return lv_color_hex(0x5BC97A);  // green
               if (p >= 25.0f) return lv_color_hex(0xF4C430);  // amber
               if (p >= 15.0f) return lv_color_hex(0xFF7849);  // orange
-              return lv_color_hex(0xE84A5F);                  // red
+              return lv_color_hex(0xE84A5F);                  // red — REFILL
       - lvgl.label.update:
           id: subtitle_label
           text: !lambda |-
             uint8_t st = id(shot_state);
             float p = id(animated_pct);
-            float shots = id(animated_shots);
             static char buf[32];
             if (st == 0) {
-              if (id(tank_pct_is_full)) {
-                snprintf(buf, sizeof(buf), "~%d shots", $shots_per_full_tank);
+              bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
+              if (refilling) {
+                snprintf(buf, sizeof(buf), "REFILL");
               } else {
-                bool refilling = (p < 15.0f) && (millis() > id(refill_snoozed_until));
-                if (refilling) snprintf(buf, sizeof(buf), "REFILL");
-                else           snprintf(buf, sizeof(buf), "~%.0f shots", shots);
+                // All four health indicators at peak = a shot pulled now
+                // is guaranteed to record cleanly. Otherwise show the
+                // most recent shot's summary so the dial still earns
+                // its real estate.
+                bool wifi_ok  = WiFi.isConnected();
+                bool mqtt_ok  = id(mqtt_client).is_connected();
+                uint32_t laser_age = millis() - id(last_laser_publish_ms);
+                bool laser_ok = id(last_laser_publish_ms) > 0 && laser_age < 5000;
+                bool ble_blue = id(lunar_ble).connected()
+                             && id(last_weight_notif_ms) > 0
+                             && (millis() - id(last_weight_notif_ms)) <= 30000;
+                if (wifi_ok && mqtt_ok && laser_ok && ble_blue) {
+                  snprintf(buf, sizeof(buf), "READY");
+                } else if (id(last_shot_weight_g_persist) > 0.0f) {
+                  snprintf(buf, sizeof(buf), "%.1fg  %.0fs",
+                           id(last_shot_weight_g_persist),
+                           id(last_shot_duration_s_persist));
+                } else {
+                  buf[0] = '\0';
+                }
               }
             } else if (st == 1) {
               snprintf(buf, sizeof(buf), "preinfusion");
@@ -570,6 +690,135 @@ interval:
             if (!connected) return lv_color_hex(0x404048);
             if (last == 0 || (millis() - last) > 30000) return lv_color_hex(0xF4C430);
             return lv_color_hex(0x0099FF);
+
+  # MQTT publish for tank %, throttled to 1 Hz. Decouples the chatty
+  # 5 Hz dial state from synchronous MQTT publishing so a stalled
+  # broker/Wi-Fi can't block the main loop and crash BLE event queues.
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(mqtt_client).is_connected()
+                  && !std::isnan(id(tank_pct).state);
+          then:
+            - mqtt.publish:
+                topic: coffee/water/pct
+                retain: true
+                payload: !lambda |-
+                  static char buf[8];
+                  snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
+                  return std::string(buf);
+
+  # LIS3DH pump detection @ 50 Hz. Reads the chip's hardware-HPF'd
+  # accel via raw I²C (Wire1 = bus_external on this Waveshare wiring),
+  # computes magnitude, and runs a 50-sample (1 s) sliding-window
+  # sustain check with hysteresis. The HPF (configured at boot,
+  # ~44 Hz cutoff) physically removes gravity + footstep frequencies
+  # before output, so the magnitude here is essentially "how much is
+  # this thing vibrating in the audio band right now".
+  #
+  # 50 Hz polling under-samples the rotary pump's 100-300 Hz signature
+  # but aliasing preserves total band-energy (Parseval) — amplitude
+  # detection still works, just at folded frequencies. If detection
+  # turns out flaky, escalate to 200 Hz polling and / or LIS3DH FIFO
+  # mode, but try the simple thing first.
+  - interval: 50ms
+    then:
+      - lambda: |-
+          // Read 6 bytes from OUT_X_L (0x28) with auto-increment (high bit
+          // set) via the ESPHome I²C bus driver. Wire1 is NOT mapped to
+          // bus_external on this build — use id(bus_external) directly.
+          auto bus = id(bus_external);
+          uint8_t reg = 0x28 | 0x80;
+          uint8_t buf[6] = {0};
+          if (bus->write(0x19, &reg, 1, false) != i2c::ERROR_OK) {
+            static uint32_t last_err_log = 0;
+            uint32_t nm = millis();
+            if (nm - last_err_log > 5000) {
+              last_err_log = nm;
+              ESP_LOGW("pump", "I2C write to 0x19 failed");
+            }
+            return;
+          }
+          if (bus->read(0x19, buf, 6) != i2c::ERROR_OK) return;
+
+          // 12-bit signed left-justified in 16-bit; >>4 to right-align.
+          // ±2 g full-scale, HR mode = 1 mg/LSB.
+          int16_t xr = (int16_t)((buf[1] << 8) | buf[0]);
+          int16_t yr = (int16_t)((buf[3] << 8) | buf[2]);
+          int16_t zr = (int16_t)((buf[5] << 8) | buf[4]);
+          float ax = (xr >> 4) * 0.001f;
+          float ay = (yr >> 4) * 0.001f;
+          float az = (zr >> 4) * 0.001f;
+          float mag = sqrtf(ax*ax + ay*ay + az*az);
+
+          // Sliding-window sustain.
+          static const uint8_t WIN_PUMP = 50;
+          static uint8_t hist[WIN_PUMP] = {0};
+          static uint8_t idx = 0;
+          float thresh = id(pump_threshold).state;
+          hist[idx] = (mag > thresh) ? 1 : 0;
+          idx = (idx + 1) % WIN_PUMP;
+          uint16_t above = 0;
+          for (uint8_t i = 0; i < WIN_PUMP; i++) above += hist[i];
+
+          uint16_t engage    = (uint16_t) id(pump_engage_count).state;
+          uint16_t disengage = engage / 3;
+          bool was_on = id(pump_running);
+          bool now_on = was_on ? (above > disengage) : (above >= engage);
+
+          if (now_on != was_on) {
+            id(pump_running) = now_on;
+            id(pump_running_bs).publish_state(now_on);
+            uint32_t now = millis();
+            if (now_on) {
+              id(pump_on_ms) = now;
+              ESP_LOGI("pump", "ON  count=%u/%u mag=%.4f thresh=%.4f",
+                       above, WIN_PUMP, mag, thresh);
+            } else {
+              ESP_LOGI("pump", "OFF count=%u/%u",
+                       above, WIN_PUMP);
+            }
+          }
+
+          // Expose live magnitude as a global so a template sensor can
+          // publish it for the web UI / diagnostics. Calibrate by
+          // watching it during ambient + pump-running and pick a
+          // threshold halfway between.
+          id(latest_pump_mag) = mag;
+
+
+  # Laser watchdog. The VL53L1X occasionally hangs (I²C bus stuck or
+  # internal state machine wedged) — `on_raw_value` stops firing while
+  # downstream template sensors keep running on the cached state, so the
+  # dial looks fine but the data is frozen. Status icon goes red within
+  # 5 s; if the chip stays silent past 60 s, soft-reboot the ESP and let
+  # init re-run. This usually shakes the chip loose; in the rare case it
+  # doesn't, only a USB unplug fixes it (no XSHUT pin wired).
+  #
+  # Defer the reboot whenever the Acaia is connected OR a shot is in
+  # progress — the user would rather have a stale tank reading than
+  # have a shot interrupted by a sensor watchdog. Once BLE drops and
+  # the shot state machine is idle, the next 5 s tick reboots if the
+  # laser is still silent.
+  #
+  # Becomes redundant when the RCWL-9610 ultrasonic replaces the laser.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              uint32_t last = id(last_laser_publish_ms);
+              if (last == 0 || (millis() - last) <= 60000) return false;
+              if (id(lunar_ble).connected()) return false;
+              if (id(shot_state) != 0) return false;
+              return true;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Laser silent >60s, BLE idle — auto-rebooting"
+            - lambda: 'App.safe_reboot();'
 
   # 5 Hz house-keeping: shot-finalise timer, DONE-display timer, backlight
   # idle-off, BLE arming. (Wake-on-motion is event-driven via the
@@ -633,6 +882,8 @@ interval:
               // Hold the DONE summary for 60 s; tap to dismiss earlier.
               id(shot_end_display_until_ms) = now + 60000;
               id(final_shot_weight_g) = final_g;
+              id(last_shot_weight_g_persist)   = final_g;
+              id(last_shot_duration_s_persist) = duration / 1000.0f;
               id(last_motion_ms) = now;   // restart idle countdown from end of shot
               id(shot_state) = 4;
 
@@ -756,11 +1007,11 @@ font:
   - file: "gfonts://Inter@200"
     id: font_huge
     size: 64
-    glyphs: "0123456789%.:sg- FUL"
+    glyphs: "0123456789%.:sg- FULOK"
   - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%/EFILRUaefghilnoprstu"
+    glyphs: "0123456789 .~%/ADEFILRUYaefghilnoprstu"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"
@@ -1092,16 +1343,19 @@ sensor:
       interrupt_pin: 1       # chip's INT1 = ESP GPIO4
       initial_high: true
 
-  # Laser tank-level sensor. Polled at ~10 Hz to keep the laser ranging
-  # near-continuously — the self-heat keeps the optical window above dew
-  # point inside the closed tank lid. LONG mode (3.6 m max) so an open
-  # lid produces real readings instead of NaN.
+  # Laser tank-level sensor. Polled at 5 Hz — matches the rate the
+  # filter lambda consumes, no faster. Higher rates only burn I²C bus
+  # time and create collision opportunities with ESP32 BLE callbacks
+  # (which keep firing because BLE stays armed for wake-on-Acaia even
+  # when the scale is off). 5 Hz is plenty for a floating target whose
+  # only fast change is a manual refill. LONG distance mode (3.6 m max)
+  # so an open lid produces real readings instead of NaN.
   - platform: vl53l1x_sensor
     i2c_id: bus_external
     address: 0x29
     name: "Tank Distance"
     id: tank_distance
-    update_interval: 100ms
+    update_interval: 200ms
     distance_mode: LONG
     on_raw_value:
       - lambda: 'id(last_laser_publish_ms) = millis();'
@@ -1118,6 +1372,19 @@ sensor:
       if (std::isnan(d)) return NAN;
       return d * 1000.0f;
 
+  # LIS3DH HPF'd accel magnitude. Publishes at 1 Hz so the web UI shows
+  # a stable readable number rather than a 50 Hz blur. Useful for
+  # calibrating Pump Threshold against real ambient + pump-on values.
+  - platform: template
+    name: "Accel Magnitude"
+    id: accel_magnitude
+    unit_of_measurement: "g"
+    accuracy_decimals: 4
+    update_interval: 1s
+    lambda: |-
+      return id(latest_pump_mag);
+
+
   - platform: template
     name: "Scale Weight (g)"
     state_topic: coffee/scale/weight
@@ -1132,33 +1399,45 @@ sensor:
   - platform: template
     name: "Tank Percent Full"
     id: tank_pct
-    state_topic: coffee/water/pct
+    # No state_topic here — the auto-publish on every state change at
+    # 5 Hz is the main culprit for synchronous MQTT-publish stalls that
+    # block the main loop and overflow BLE callback queues. The dial
+    # reads .state directly so it stays smooth at 5 Hz; MQTT publish
+    # happens manually at 1 Hz from a separate interval block.
     unit_of_measurement: "%"
     accuracy_decimals: 0
     update_interval: 200ms
     lambda: |-
-      // Piecewise-linear calibration anchors (sensor mm → tank %):
-      //   211 mm → 0 %    (drained, just below float-trip)
-      //   134 mm → 25 %   (+5 cm)
-      //    80 mm → 50 %   (+10 cm)
-      //   <80 mm → linear extrapolation at the 134→80 slope
-      // Sensor bias grows non-linearly toward the lid (off-axis bounces),
-      // hence the interpolation rather than a two-point empty/full map.
-      // See docs/calibration.md to re-tune for a different tank.
+      // Linear calibration anchored to the geometry, not to chip quirks.
+      // VL53L1X is factory-trimmed; with a floating diffuse target the
+      // raw distance tracks water level 1:1 over the chip's working
+      // range (30–200 mm here).
+      //
+      //   D_empty = 200 mm  →  0 %   (refill cutout, −20 cm mark)
+      //   D_xover =  30 mm  → 85 %   (chip's spec minimum)
+      //   < 30 mm  →  FULL  via the close_count classifier above
+      //
+      // The 85 % anchor reflects real geometry: brim is 200 mm of water
+      // travel above the empty mark, but the sensor goes blind in its
+      // last 30 mm of dead zone. So 30 mm distance corresponds to
+      // 170/200 = 85 % of the way from empty to brim, and the remaining
+      // 15 % gets merged into the FULL display.
+      // See docs/calibration.md.
       auto calibrated_pct = [](float d) -> float {
-        float pct;
-        if      (d >= 211.0f) pct = 0.0f;
-        else if (d >= 134.0f) pct =  0.0f + (211.0f - d) * 25.0f / (211.0f - 134.0f);
-        else if (d >=  80.0f) pct = 25.0f + (134.0f - d) * 25.0f / (134.0f -  80.0f);
-        else                  pct = 50.0f + ( 80.0f - d) * 25.0f / (134.0f -  80.0f);
+        const float D_EMPTY = 200.0f;
+        const float D_XOVER =  30.0f;
+        const float PCT_AT_XOVER = 85.0f;
+        float pct = PCT_AT_XOVER * (D_EMPTY - d) / (D_EMPTY - D_XOVER);
         if (pct > 100.0f) pct = 100.0f;
         if (pct < 0.0f)   pct = 0.0f;
         return pct;
       };
 
-      // 31-sample ring buffer (~6 s at 5 Hz). NaN entries push too, so
-      // a silent sensor self-clears the buffer over time.
-      static const uint8_t WIN = 31;
+      // 30-sample ring buffer (~6 s at 5 Hz). With the floating target,
+      // 3 s was responsive but the dial flickered a few % as the float
+      // bobbed; doubling the window smooths real surface motion without
+      // making refill detection laggy.
+      static const uint8_t WIN = 30;
       static float buf[WIN];
       static bool buf_initialised = false;
       if (!buf_initialised) {
@@ -1167,41 +1446,68 @@ sensor:
       }
       static uint8_t idx = 0;
 
-      // m5k10 VL53L1X fork reports metres; convert to mm.
+      // m5k10 VL53L1X fork reports metres; convert to mm and store raw.
+      // Sub-30 mm reads ARE kept (real brim data lives there with the
+      // float pressed close), but 0 mm is the chip's "couldn't lock on"
+      // sentinel — treat as NaN so it doesn't masquerade as a close
+      // target when the float briefly drifts out of the cone.
       float dist_m = id(tank_distance).state;
-      buf[idx] = std::isnan(dist_m) ? NAN : dist_m * 1000.0f;
+      float dist_mm = std::isnan(dist_m) ? NAN : dist_m * 1000.0f;
+      if (!std::isnan(dist_mm) && dist_mm < 1.0f) dist_mm = NAN;
+      buf[idx] = dist_mm;
       idx = (idx + 1) % WIN;
 
-      // Take the MAX of valid entries: mounting wobble + lid-edge bounces
-      // produce only-shorter readings, so the longest is closest to truth.
-      float max_dist = -1.0f;
+      // Three-way classify the buffer:
+      //   close_count: <30 mm — float pressed near the sensor (brim)
+      //   valid_count: 30–4000 mm — float in the calibrated range
+      //   (NaN entries don't count)
+      // MAX is over the calibrated-range bucket only; mounting wobble +
+      // lid-edge bounces produce only-shorter readings so longest wins.
+      uint8_t close_count = 0;
       uint8_t valid_count = 0;
+      float max_dist = -1.0f;
       for (uint8_t i = 0; i < WIN; i++) {
         if (!std::isnan(buf[i])) {
-          valid_count++;
-          if (buf[i] > max_dist) max_dist = buf[i];
+          if (buf[i] < 30.0f) {
+            close_count++;
+          } else {
+            valid_count++;
+            if (buf[i] > max_dist) max_dist = buf[i];
+          }
         }
       }
 
       // Cache the buffer's max for the diagnostic page (the 'live'
-      // tank_distance.state can be NaN at any moment in the dead zone).
+      // tank_distance.state can be NaN at any moment).
       if (valid_count > 0) id(last_valid_distance_mm) = max_dist;
 
-      // All-NaN buffer = sensor in total dead zone (water at brim) → FULL.
-      float pct = (valid_count == 0) ? 100.0f : calibrated_pct(max_dist);
+      // Decide percentage from the three-way classification. Priority:
+      //   1) close_count majority      → FULL  (float at brim, sub-30 mm)
+      //   2) valid_count above trust   → linear calibration on max
+      //   3) some signal but not great → hold last good
+      //   4) >10 s with no signal      → FULL  (assume brim)
+      const uint8_t TRUST_THRESHOLD = (WIN * 7) / 10;   // 70 %
+      static float last_trusted_pct = NAN;
+      static uint32_t last_any_signal_ms = 0;
+      if (close_count >= (WIN * 2 / 3)) {
+        last_trusted_pct = 100.0f;                     // brim
+        last_any_signal_ms = millis();
+      } else if (valid_count >= TRUST_THRESHOLD) {
+        last_trusted_pct = calibrated_pct(max_dist);
+        last_any_signal_ms = millis();
+      } else if (valid_count + close_count > 0) {
+        last_any_signal_ms = millis();                 // hold pct
+      }
+      float pct;
+      if (millis() - last_any_signal_ms > 10000) {
+        pct = 100.0f;                                  // sustained no signal
+      } else if (!std::isnan(last_trusted_pct)) {
+        pct = last_trusted_pct;
+      } else {
+        pct = 100.0f;                                  // pre-first-reading
+      }
       id(tank_pct_is_full) = pct >= id(full_display_threshold).state;
       return pct;
-
-  - platform: template
-    name: "Shots Remaining"
-    id: shots_remaining
-    unit_of_measurement: "shots"
-    accuracy_decimals: 0
-    update_interval: 200ms
-    lambda: |-
-      float pct = id(tank_pct).state;
-      if (isnan(pct)) return NAN;
-      return pct * (float)$shots_per_full_tank / 100.0f;
 
   # Acaia Lunar — weight (kg, ESPHome convention) and flow rate (g/s).
   # The weight filter mirrors grams into current_weight_g and runs the
@@ -1270,27 +1576,58 @@ sensor:
             // IDLE -> EXTRACTING: rising weight in espresso range, sustained
             // for at least 3 consecutive samples (~300ms). The sustain check
             // filters out single-sample bumps and tare pulses.
+            //
+            // Shot is gated on SCALE WEIGHT, not pump. A pump-only event
+            // (grouphead flush, descale flush) leaves the scale at 0 and
+            // never fires this branch — no false shot recorded.
             if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f && consec_rises >= 3) {
               id(shot_state) = 2;
-              // Backdate to the earliest detectable rise so the reported
-              // duration matches the dashboard's view of the curve.
-              id(shot_start_ms) = (earliest_rise_ms != 0)
+              // Backdate the shot's start timestamp. Priority order:
+              //   1. pump_on_ms (preinfusion lever-up before water touched coffee)
+              //   2. earliest_rise_ms (first weight rise, if pump wasn't seen)
+              //   3. now (no earlier signal — should be rare)
+              // Only trust pump_on_ms if it fired in the last 60 s and is
+              // earlier than the earliest weight rise (otherwise it's
+              // stale and we'd backdate the shot incorrectly).
+              uint32_t candidate_start = (earliest_rise_ms != 0)
                   ? earliest_rise_ms : now;
+              uint32_t pon = id(pump_on_ms);
+              bool pump_fresh = (pon != 0)
+                             && (now - pon) < 60000
+                             && pon < candidate_start;
+              if (pump_fresh) candidate_start = pon;
+              id(shot_start_ms) = candidate_start;
+              uint32_t dwell_ms = (earliest_rise_ms != 0 && pump_fresh)
+                  ? (earliest_rise_ms - pon) : 0;
+
               earliest_rise_ms = 0;
               id(pump_off_ms) = now;
               id(peak_flow_g_s) = 0.0f;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
               uint32_t backdate_ms = now - id(shot_start_ms);
-              ESP_LOGI("shot", "START (weight=%.1fg tank=%.0f%% backdated=%ums)",
-                       g, id(tank_pct_at_shot_start), backdate_ms);
+              ESP_LOGI("shot",
+                       "START weight=%.1fg tank=%.0f%% backdated=%ums dwell=%ums",
+                       g, id(tank_pct_at_shot_start), backdate_ms, dwell_ms);
 
-              // MQTT: emit shot/start event for the dashboard.
-              char mqtt_buf[160];
+              // MQTT: shot/start payload.
+              //
+              // dwell_ms = pump_on → first detectable drop on scale. It is
+              // a COMPOSITE figure that bundles mechanical preinfusion +
+              // bloom + any plumbing dead-time. We can't split those phases
+              // without grouphead pressure data. When a Bookoo (or similar)
+              // pressure sensor lands the schema will GROW to include
+              // preinfusion_ms (pump_on → ~7 bar) and bloom_ms (7 bar →
+              // first drop), with dwell_ms remaining as their sum for
+              // continuity. Zero here = pump_on_ms was stale or the
+              // pump-detect didn't fire before the first drop.
+              char mqtt_buf[200];
               snprintf(mqtt_buf, sizeof(mqtt_buf),
-                "{\"shot_id\":\"%u\",\"tank_pct_at_start\":%.0f,\"device\":\"coffee-tank\"}",
+                "{\"shot_id\":\"%u\",\"tank_pct_at_start\":%.0f,"
+                "\"dwell_ms\":%u,\"device\":\"coffee-tank\"}",
                 (unsigned) id(shot_start_ms),
-                std::isnan(id(tank_pct_at_shot_start)) ? -1.0f : id(tank_pct_at_shot_start));
+                std::isnan(id(tank_pct_at_shot_start)) ? -1.0f : id(tank_pct_at_shot_start),
+                dwell_ms);
               id(mqtt_client).publish("coffee/shot/start", mqtt_buf);
             }
             // EXTRACTING: refresh the settling-timer reference on every
