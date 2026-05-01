@@ -18,9 +18,13 @@ AcaiaResetTimerAction = acaia_ns.class_("AcaiaResetTimerAction", automation.Acti
 AcaiaStartTimerAction = acaia_ns.class_("AcaiaStartTimerAction", automation.Action)
 AcaiaStopTimerAction = acaia_ns.class_("AcaiaStopTimerAction", automation.Action)
 AcaiaTareTrigger = acaia_ns.class_("AcaiaTareTrigger", automation.Trigger.template())
+AcaiaStartTrigger = acaia_ns.class_("AcaiaStartTrigger", automation.Trigger.template(cg.float_))
+AcaiaStopTrigger = acaia_ns.class_("AcaiaStopTrigger", automation.Trigger.template(cg.float_))
 
 CONF_ACAIA_ID = "acaia_id"
 CONF_ON_TARE = "on_tare"
+CONF_ON_BUTTON_START = "on_button_start"
+CONF_ON_BUTTON_STOP = "on_button_stop"
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -28,6 +32,16 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_ON_TARE): automation.validate_automation(
             {
                 cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(AcaiaTareTrigger),
+            }
+        ),
+        cv.Optional(CONF_ON_BUTTON_START): automation.validate_automation(
+            {
+                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(AcaiaStartTrigger),
+            }
+        ),
+        cv.Optional(CONF_ON_BUTTON_STOP): automation.validate_automation(
+            {
+                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(AcaiaStopTrigger),
             }
         ),
     }
@@ -55,3 +69,9 @@ async def to_code(config):
     for conf in config.get(CONF_ON_TARE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [], conf)
+    for conf in config.get(CONF_ON_BUTTON_START, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [(cg.float_, "x")], conf)
+    for conf in config.get(CONF_ON_BUTTON_STOP, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [(cg.float_, "x")], conf)

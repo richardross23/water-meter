@@ -70,6 +70,40 @@ namespace esphome {
                 });
             }
         };
+
+        // Acaia auto-start (cup placed + flow detected by the scale's
+        // internal logic) OR manual press of the start button — both fire
+        // the same protocol event. Fires with weight (g) as `x`; weight
+        // may be 0 or NaN if the message didn't carry one.
+        class AcaiaStartTrigger : public Trigger<float> {
+        public:
+            explicit AcaiaStartTrigger(Acaia *acaia) {
+                acaia->add_on_message_callback([this](AcaiaMessage msg) {
+                    if (msg.type == AcaiaMessageType::tare_start_stop_reset
+                        && msg.button == AcaiaButton::start) {
+                        this->trigger(msg.has_weight ? msg.weight : NAN);
+                    }
+                });
+            }
+        };
+
+        // Acaia auto-stop (the scale's proprietary algorithm decides flow
+        // has finished) OR manual press of the stop button — both fire the
+        // same protocol event. Authoritative "last drop" signal — better
+        // tuned than anything we could derive from raw weight samples
+        // because it lives on the scale firmware. Fires with weight (g)
+        // as `x`.
+        class AcaiaStopTrigger : public Trigger<float> {
+        public:
+            explicit AcaiaStopTrigger(Acaia *acaia) {
+                acaia->add_on_message_callback([this](AcaiaMessage msg) {
+                    if (msg.type == AcaiaMessageType::tare_start_stop_reset
+                        && msg.button == AcaiaButton::stop) {
+                        this->trigger(msg.has_weight ? msg.weight : NAN);
+                    }
+                });
+            }
+        };
     }
 }
 

@@ -134,6 +134,29 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  # Acaia auto-start / auto-stop event captures, populated by the BLE
+  # button-event triggers. Authoritative "first flow" / "last drop"
+  # markers from the scale's own internal algorithm — better tuned than
+  # any threshold we'd cook up locally. ms is millis() at event arrival;
+  # the shot/end MQTT payload converts these to relative offsets and
+  # only includes them if they fired during the current shot window.
+  - id: last_acaia_start_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: last_acaia_start_weight_g
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  - id: last_acaia_stop_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: last_acaia_stop_weight_g
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+
   # LIS3DH-driven pump detection. Set on engage transition so the
   # shot-start logic can backdate preinfusion to "pump came on at T".
   - id: pump_running
@@ -144,11 +167,61 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  # LIS3DH-detected canonical falling edge — set when a SUSTAINED
+  # pump-engage period ends (the engage lasted ≥ MIN_ENGAGE_FOR_PUMP_OFF_MS
+  # before disengaging). Filters out short-duration disengage events
+  # caused by post-shot mechanical settling, cup placement on the drip
+  # tray, or lever-spring spin-down resonance — none of which are real
+  # pump-off events but all of which can briefly trip the chip's
+  # sustain window from "above engage" → "below disengage" → "above
+  # engage" again within a second or two of the actual pump shutting
+  # down. We additionally lock this to the FIRST qualified falling edge
+  # per shot via pump_off_locked, so a second legitimate pump cycle
+  # (e.g. user flushes the grouphead immediately after the pull) doesn't
+  # overwrite the real shot's pump_off.
+  - id: last_pump_off_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Tracks when the current pump-engage period started. Used to compute
+  # engage duration on the disengage transition.
+  - id: pump_engage_start_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Once a qualified pump_off is recorded for this shot, lock it.
+  # Reset to false at IDLE→EXTRACT transition.
+  - id: pump_off_locked
+    type: bool
+    initial_value: 'false'
+    restore_value: false
   # Latest accelerometer magnitude (g), HPF'd. Read by a template sensor
   # so the web UI shows a live numeric value during tuning.
   - id: latest_pump_mag
     type: float
     initial_value: '0.0f'
+    restore_value: false
+  # Updated whenever the LIS3DH read lambda completes a successful I²C
+  # transaction. Used by the laser icon as a combined "external bus
+  # sensors are live" indicator and by the READY subtitle predicate.
+  # Stale → icon goes red, READY drops.
+  - id: last_lis3dh_read_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+
+  # RCWL-9610 ultrasonic ranger (I²C address 0x57, on bus_external
+  # alongside the laser and LIS3DH). Latest distance in mm — written
+  # by the read state machine every ~300 ms, published by a template
+  # sensor for observation. Not driving the dial yet; we run parallel
+  # with the laser+float for comparison before flipping the primary.
+  - id: latest_ultrasonic_mm
+    type: float
+    initial_value: 'NAN'
+    restore_value: false
+  - id: ultrasonic_state
+    type: uint8_t
+    initial_value: '0'
     restore_value: false
   - id: shot_end_display_until_ms
     type: uint32_t
@@ -159,6 +232,16 @@ globals:
     initial_value: '0.0f'
     restore_value: false
   - id: peak_flow_g_s
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  # Highest weight observed during the active shot. Used as final_g at
+  # shot finalise, NOT current_weight_g — current_weight_g is a snapshot
+  # vulnerable to cup-removal mid-settle, scale bumps, or any weight
+  # excursion at the wrong instant. Peak is monotonic so the worst case
+  # is "we report what was actually in the cup at its high point",
+  # which is what the user wants. Reset to 0 at shot start.
+  - id: peak_weight_g
     type: float
     initial_value: '0.0f'
     restore_value: false
@@ -419,6 +502,22 @@ acaia:
         } else {
           ESP_LOGD("acaia", "tare event (state=%u)", id(shot_state));
         }
+  # Auto-start: the Acaia's internal algorithm (or user button press)
+  # marking "scale considers a shot to have started". Useful as a
+  # cross-reference against pump_on_ms and the firmware's own scale-
+  # weight-rise trigger.
+  on_button_start:
+    - lambda: |-
+        id(last_acaia_start_ms) = millis();
+        id(last_acaia_start_weight_g) = std::isnan(x) ? 0.0f : x;
+        ESP_LOGI("acaia", "BUTTON START w=%.2fg", x);
+  # Auto-stop: the Acaia's "shot is done" event. Authoritative
+  # last-drop time + weight, populated for the shot/end MQTT payload.
+  on_button_stop:
+    - lambda: |-
+        id(last_acaia_stop_ms) = millis();
+        id(last_acaia_stop_weight_g) = std::isnan(x) ? 0.0f : x;
+        ESP_LOGI("acaia", "BUTTON STOP w=%.2fg", x);
 
 # Tap / double-tap / long-press are computed from touch durations in the
 # on_touch / on_release handlers — the CST816 only reports raw events.
@@ -617,12 +716,17 @@ interval:
                 // its real estate.
                 bool wifi_ok  = WiFi.isConnected();
                 bool mqtt_ok  = id(mqtt_client).is_connected();
-                uint32_t laser_age = millis() - id(last_laser_publish_ms);
-                bool laser_ok = id(last_laser_publish_ms) > 0 && laser_age < 5000;
+                uint32_t now_ms2 = millis();
+                // "Sensors" check matches the laser icon: both the laser
+                // and the LIS3DH must be reading fresh.
+                bool laser_ok = id(last_laser_publish_ms) > 0
+                             && (now_ms2 - id(last_laser_publish_ms)) < 5000;
+                bool accel_ok = id(last_lis3dh_read_ms) > 0
+                             && (now_ms2 - id(last_lis3dh_read_ms)) < 5000;
                 bool ble_blue = id(lunar_ble).connected()
                              && id(last_weight_notif_ms) > 0
-                             && (millis() - id(last_weight_notif_ms)) <= 30000;
-                if (wifi_ok && mqtt_ok && laser_ok && ble_blue) {
+                             && (now_ms2 - id(last_weight_notif_ms)) <= 30000;
+                if (wifi_ok && mqtt_ok && laser_ok && accel_ok && ble_blue) {
                   snprintf(buf, sizeof(buf), "READY");
                 } else if (id(last_shot_weight_g_persist) > 0.0f) {
                   snprintf(buf, sizeof(buf), "%.1fg  %.0fs",
@@ -671,14 +775,25 @@ interval:
             return id(mqtt_client).is_connected() ? lv_color_hex(0x5BC97A)
                                                   : lv_color_hex(0xE84A5F);
       - lvgl.label.update:
-          id: status_laser
+          id: status_sensors
           text_color: !lambda |-
-            // Healthy = sensor is publishing (any value, NaN included).
-            // Dead-zone NaN counts as alive — the chip is doing its job.
-            uint32_t last = id(last_laser_publish_ms);
-            if (last == 0) return lv_color_hex(0x404048);          // gray = booting
-            if ((millis() - last) > 5000) return lv_color_hex(0xE84A5F);  // red = silent
-            return lv_color_hex(0x5BC97A);                         // green = alive
+            // Combined health for both sensors on bus_external (the
+            // laser AND the LIS3DH accelerometer share this icon since
+            // they share the bus and a failure mode of either typically
+            // implicates the wiring rather than just one chip). Either
+            // stale → icon goes red.
+            //
+            // Laser healthy = publishing (any value, NaN included —
+            // dead-zone NaN counts as alive). Accel healthy = read
+            // lambda completed an I²C transaction within 5 s.
+            uint32_t now = millis();
+            uint32_t last_laser = id(last_laser_publish_ms);
+            uint32_t last_accel = id(last_lis3dh_read_ms);
+            if (last_laser == 0 || last_accel == 0)
+              return lv_color_hex(0x404048);                       // gray = booting
+            if ((now - last_laser) > 5000 || (now - last_accel) > 5000)
+              return lv_color_hex(0xE84A5F);                       // red = one or both silent
+            return lv_color_hex(0x5BC97A);                         // green = both alive
       - lvgl.label.update:
           id: status_scale
           text_color: !lambda |-
@@ -742,6 +857,8 @@ interval:
             return;
           }
           if (bus->read(0x19, buf, 6) != i2c::ERROR_OK) return;
+          // Both transactions succeeded — chip is alive, stamp freshness.
+          id(last_lis3dh_read_ms) = millis();
 
           // 12-bit signed left-justified in 16-bit; >>4 to right-align.
           // ±2 g full-scale, HR mode = 1 mg/LSB.
@@ -774,11 +891,31 @@ interval:
             uint32_t now = millis();
             if (now_on) {
               id(pump_on_ms) = now;
+              id(pump_engage_start_ms) = now;
               ESP_LOGI("pump", "ON  count=%u/%u mag=%.4f thresh=%.4f",
                        above, WIN_PUMP, mag, thresh);
             } else {
-              ESP_LOGI("pump", "OFF count=%u/%u",
-                       above, WIN_PUMP);
+              // Only treat this falling edge as a real pump-off if the
+              // engage period was sustained for at least 10 s — short
+              // engage→disengage cycles within a couple of seconds are
+              // post-shot mechanical resonance, not the actual pump
+              // shutting down. And once we've recorded the canonical
+              // pump_off for this shot, lock it so a subsequent flush
+              // doesn't overwrite.
+              const uint32_t MIN_ENGAGE_FOR_PUMP_OFF_MS = 10000;
+              uint32_t engage_dur = now - id(pump_engage_start_ms);
+              if (engage_dur >= MIN_ENGAGE_FOR_PUMP_OFF_MS
+                  && !id(pump_off_locked)) {
+                id(last_pump_off_ms) = now;
+                id(pump_off_locked) = true;
+                ESP_LOGI("pump", "OFF count=%u/%u (engage=%us, recorded)",
+                         above, WIN_PUMP, engage_dur / 1000);
+              } else {
+                ESP_LOGI("pump", "OFF count=%u/%u (engage=%us, ignored — %s)",
+                         above, WIN_PUMP, engage_dur / 1000,
+                         id(pump_off_locked) ? "already locked"
+                                             : "engage too brief");
+              }
             }
           }
 
@@ -788,6 +925,50 @@ interval:
           // threshold halfway between.
           id(latest_pump_mag) = mag;
 
+
+  # RCWL-9610 ultrasonic ranger state machine. The chip's I²C
+  # protocol is:
+  #   1) Write 0x01 to address 0x57 to trigger a measurement.
+  #   2) Wait ~70-200 ms for the ping + echo + computation.
+  #   3) Read 3 bytes; the distance in MICROMETRES big-endian.
+  # We can't block the main loop for 200 ms, so split across ticks:
+  # state 0 = trigger, state 1 = cooldown (skip), state 2 = read +
+  # advance back to 0. At a 100 ms tick this gives one fresh reading
+  # every 300 ms (~3.3 Hz). Plenty for tank water level.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          auto bus = id(bus_external);
+          uint8_t state = id(ultrasonic_state);
+          if (state == 0) {
+            // Trigger.
+            uint8_t cmd = 0x01;
+            if (bus->write(0x57, &cmd, 1) == i2c::ERROR_OK) {
+              id(ultrasonic_state) = 1;
+            }
+            // Stay in state 0 on failure → retry next tick.
+          } else if (state == 1) {
+            // Cooldown — wait one tick (100 ms) before reading.
+            id(ultrasonic_state) = 2;
+          } else {
+            // Read 3 bytes.
+            uint8_t buf[3] = {0};
+            if (bus->read(0x57, buf, 3) == i2c::ERROR_OK) {
+              uint32_t dist_um = ((uint32_t)buf[0] << 16)
+                               | ((uint32_t)buf[1] <<  8)
+                               | (uint32_t)buf[2];
+              float dist_mm = dist_um / 1000.0f;
+              // Reject 0 (chip returned no signal) and absurd values
+              // (>5000 mm — beyond the chip's spec). Plausible
+              // readings range 30 mm – 4500 mm.
+              if (dist_mm > 30.0f && dist_mm < 5000.0f) {
+                id(latest_ultrasonic_mm) = dist_mm;
+              } else {
+                id(latest_ultrasonic_mm) = NAN;
+              }
+            }
+            id(ultrasonic_state) = 0;
+          }
 
   # Laser watchdog. The VL53L1X occasionally hangs (I²C bus stuck or
   # internal state machine wedged) — `on_raw_value` stops firing while
@@ -859,7 +1040,13 @@ interval:
           if (id(shot_state) == 2 && (millis() - id(pump_off_ms)) > 5000) {
             uint32_t now = millis();
             uint32_t duration = id(pump_off_ms) - id(shot_start_ms);
-            float final_g = id(current_weight_g);
+            // Use the peak observed across the shot, NOT the current
+            // snapshot — current_weight_g can be 0 if the user lifted
+            // the cup before the 5-s settle timer expired. Fall back
+            // to current_weight_g only if peak somehow stayed at 0
+            // (defensive; shouldn't happen on a real shot).
+            float final_g = id(peak_weight_g);
+            if (final_g <= 0.0f) final_g = id(current_weight_g);
             float peak    = id(peak_flow_g_s);
             float tankp   = id(tank_pct_at_shot_start);
 
@@ -888,13 +1075,58 @@ interval:
               id(shot_state) = 4;
 
               // MQTT: shot summary for the dashboard.
-              char mqtt_buf[256];
+              //
+              // Optional Acaia button-event fields, included only when
+              // the corresponding scale event fired during this shot's
+              // window. The dashboard uses these for after_drip_s
+              // computation (acaia_stop_at_ms − pump_off equivalent in
+              // its own time base) and as a cross-reference anchor for
+              // first-flow detection.
+              uint32_t shot_start = id(shot_start_ms);
+              uint32_t now_ms = millis();
+              char extras[240] = "";
+              size_t pos = 0;
+              // LIS3DH-detected pump_off — falling edge of the pump-
+              // detection state machine. Last falling edge between
+              // shot_start and now wins. Absent if the accelerometer
+              // never observed a sustained drop within the shot window
+              // (rare — would mean the firmware finalised on weight
+              // settle before the chip's hysteresis released).
+              uint32_t poff = id(last_pump_off_ms);
+              if (poff != 0 && poff >= shot_start && poff <= now_ms) {
+                uint32_t rel = poff - shot_start;
+                pos += snprintf(extras + pos, sizeof(extras) - pos,
+                  ",\"pump_off_at_ms\":%u", rel);
+              }
+              // Acaia button events (manual presses primarily — the
+              // scale's auto-stop turned out not to broadcast over BLE).
+              // Included only when the corresponding event fired during
+              // this shot's window; absence is the signal.
+              uint32_t a_start = id(last_acaia_start_ms);
+              if (a_start != 0
+                  && (int32_t)(a_start - shot_start) > -60000
+                  && a_start <= now_ms) {
+                int32_t rel = (int32_t)(a_start - shot_start);
+                pos += snprintf(extras + pos, sizeof(extras) - pos,
+                  ",\"acaia_start_at_ms\":%d,\"acaia_start_weight_g\":%.2f",
+                  rel, id(last_acaia_start_weight_g));
+              }
+              uint32_t a_stop = id(last_acaia_stop_ms);
+              if (a_stop != 0 && a_stop >= shot_start && a_stop <= now_ms) {
+                uint32_t rel = a_stop - shot_start;
+                pos += snprintf(extras + pos, sizeof(extras) - pos,
+                  ",\"acaia_stop_at_ms\":%u,\"acaia_stop_weight_g\":%.2f",
+                  rel, id(last_acaia_stop_weight_g));
+              }
+
+              char mqtt_buf[480];
               snprintf(mqtt_buf, sizeof(mqtt_buf),
                 "{\"shot_id\":\"%u\",\"duration_s\":%.1f,\"final_weight_g\":%.1f,"
-                "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f}",
-                (unsigned) id(shot_start_ms),
+                "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f%s}",
+                (unsigned) shot_start,
                 duration / 1000.0f, final_g, peak,
-                std::isnan(tankp) ? -1.0f : tankp);
+                std::isnan(tankp) ? -1.0f : tankp,
+                extras);
               id(mqtt_client).publish("coffee/shot/end", mqtt_buf);
             }
           }
@@ -1026,7 +1258,7 @@ font:
     glyphs:
       - "\U0000E63E"   # wifi
       - "\U0000E2BD"   # cloud (MQTT broker)
-      - "\U0000EA0B"   # bolt (laser tank sensor)
+      - "\U0000E51E"   # sensors (combined: tank-level sensor + LIS3DH accel)
       - "\U0000E1A7"   # bluetooth (Acaia scale)
 
 display:
@@ -1079,11 +1311,11 @@ lvgl:
             text_font: font_icons
             text_color: col_subtle
         - label:
-            id: status_laser
+            id: status_sensors
             align: TOP_MID
             x: 14
             y: 38
-            text: "\U0000EA0B"
+            text: "\U0000E51E"
             text_font: font_icons
             text_color: col_subtle
         - label:
@@ -1384,6 +1616,18 @@ sensor:
     lambda: |-
       return id(latest_pump_mag);
 
+  # RCWL-9610 ultrasonic — published for observation alongside the
+  # laser. Not yet driving the dial / tank_pct calibration; comparison
+  # data only until the laser is retired.
+  - platform: template
+    name: "Tank Ultrasonic Distance (mm)"
+    id: tank_ultrasonic_mm
+    unit_of_measurement: "mm"
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      return id(latest_ultrasonic_mm);
+
 
   - platform: template
     name: "Scale Weight (g)"
@@ -1408,26 +1652,24 @@ sensor:
     accuracy_decimals: 0
     update_interval: 200ms
     lambda: |-
-      // Linear calibration anchored to the geometry, not to chip quirks.
-      // VL53L1X is factory-trimmed; with a floating diffuse target the
-      // raw distance tracks water level 1:1 over the chip's working
-      // range (30–200 mm here).
+      // Linear calibration tied to the RCWL-9610 ultrasonic — water
+      // surface is now the direct target (no float needed). Two-point
+      // anchored from the on-machine calibration walk:
       //
-      //   D_empty = 200 mm  →  0 %   (refill cutout, −20 cm mark)
-      //   D_xover =  30 mm  → 85 %   (chip's spec minimum)
-      //   < 30 mm  →  FULL  via the close_count classifier above
+      //   D_empty = 184 mm →  0 %   (−20 cm water level / refill cutout)
+      //   D_mid   =  95 mm → 50 %   (−10 cm water level)
+      //   D_brim  =   6 mm →100 %   (linear extrapolation to physical brim)
       //
-      // The 85 % anchor reflects real geometry: brim is 200 mm of water
-      // travel above the empty mark, but the sensor goes blind in its
-      // last 30 mm of dead zone. So 30 mm distance corresponds to
-      // 170/200 = 85 % of the way from empty to brim, and the remaining
-      // 15 % gets merged into the FULL display.
-      // See docs/calibration.md.
+      // The chip's usable range bottoms out around 30 mm. Below that the
+      // ultrasonic state machine returns NaN (already filtered upstream),
+      // so the dial maxes out at ~86 % on a real refill before the trust
+      // gate's all-NaN timeout flips it to FULL. That's the user's
+      // chosen behaviour: "calculate to brim, when we get inside the
+      // sensor usable range we say FULL". See docs/calibration.md.
       auto calibrated_pct = [](float d) -> float {
-        const float D_EMPTY = 200.0f;
-        const float D_XOVER =  30.0f;
-        const float PCT_AT_XOVER = 85.0f;
-        float pct = PCT_AT_XOVER * (D_EMPTY - d) / (D_EMPTY - D_XOVER);
+        const float D_EMPTY = 184.0f;
+        const float D_BRIM  =   6.0f;
+        float pct = 100.0f * (D_EMPTY - d) / (D_EMPTY - D_BRIM);
         if (pct > 100.0f) pct = 100.0f;
         if (pct < 0.0f)   pct = 0.0f;
         return pct;
@@ -1446,14 +1688,11 @@ sensor:
       }
       static uint8_t idx = 0;
 
-      // m5k10 VL53L1X fork reports metres; convert to mm and store raw.
-      // Sub-30 mm reads ARE kept (real brim data lives there with the
-      // float pressed close), but 0 mm is the chip's "couldn't lock on"
-      // sentinel — treat as NaN so it doesn't masquerade as a close
-      // target when the float briefly drifts out of the cone.
-      float dist_m = id(tank_distance).state;
-      float dist_mm = std::isnan(dist_m) ? NAN : dist_m * 1000.0f;
-      if (!std::isnan(dist_mm) && dist_mm < 1.0f) dist_mm = NAN;
+      // RCWL-9610 ultrasonic reads water surface directly (no float).
+      // The state machine already converts to mm and NaNs out chip
+      // dead-zone returns (<30 mm) and absurd values (>5000 mm), so
+      // we just stuff the latest value into the smoothing buffer.
+      float dist_mm = id(latest_ultrasonic_mm);
       buf[idx] = dist_mm;
       idx = (idx + 1) % WIN;
 
@@ -1522,6 +1761,15 @@ sensor:
         - lambda: |-
             float g = x * 1000.0f;
             id(current_weight_g) = g;
+            // Track peak weight across the active shot. Used for final_g
+            // at finalise instead of the current snapshot — defends
+            // against cup-removal-mid-settle, scale bumps, or any
+            // weight excursion at the wrong instant. Peak is monotonic
+            // across the shot's lifetime; reset to 0 at IDLE→EXTRACT.
+            uint8_t st_peak = id(shot_state);
+            if ((st_peak == 2 || st_peak == 4) && g > id(peak_weight_g)) {
+              id(peak_weight_g) = g;
+            }
             id(last_acaia_activity_ms) = millis();
             id(last_weight_notif_ms) = millis();
 
@@ -1603,6 +1851,12 @@ sensor:
               earliest_rise_ms = 0;
               id(pump_off_ms) = now;
               id(peak_flow_g_s) = 0.0f;
+              id(peak_weight_g) = 0.0f;
+              // Reset the pump_off lock so this new shot can record its
+              // own canonical falling edge. last_pump_off_ms itself is
+              // not reset — the shot/end window check filters by
+              // shot_start_ms.
+              id(pump_off_locked) = false;
               id(tank_pct_at_shot_start) = id(tank_pct).has_state()
                 ? id(tank_pct).state : NAN;
               uint32_t backdate_ms = now - id(shot_start_ms);
