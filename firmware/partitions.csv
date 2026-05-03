@@ -1,8 +1,19 @@
-# Custom partition layout for the ESP32-S3R2 (4 MB flash).
-# Bumps each OTA slot from 1.75 MB → 1.94 MB by reclaiming the last
-# 384 KB of flash that the default Arduino-ESP32 layout leaves unused.
+# Custom partition layout for the ESP32-S3R2 (8 MB flash; previous
+# layout only used the first 4 MB).
+#
+# Each OTA slot stays at 1.94 MB (firmware ~1.7 MB; ~250 KB headroom).
+# The newly-reclaimed 4 MB at the tail of flash becomes a LittleFS
+# data partition labelled "shots" — the firmware mounts it for
+# persistent per-shot raw-capture archive (see coffee_raw_capture.h).
+#
 # Keeps the ESPHome-required eeprom partition (used for restore_value
 # preferences on number entities and similar).
+#
+# IMPORTANT: changing the partition table requires a USB flash, NOT
+# OTA — esp_ota_get_next_update_partition() updates only the app
+# slot, not the partition table. After USB flash the device will see
+# the full 4 MB shots partition; until then it operates on whatever
+# partition table is currently in flash.
 #
 # Name,    Type, SubType,  Offset,    Size,
 nvs,       data, nvs,      0x9000,    0x5000,
@@ -10,4 +21,4 @@ otadata,   data, ota,      0xE000,    0x2000,
 app0,      app,  ota_0,    0x10000,   0x1F0000,
 app1,      app,  ota_1,    0x200000,  0x1F0000,
 eeprom,    data, 0x99,     0x3F0000,  0x1000,
-spiffs,    data, spiffs,   0x3F1000,  0xF000,
+shots,     data, spiffs,   0x3F1000,  0x40F000,

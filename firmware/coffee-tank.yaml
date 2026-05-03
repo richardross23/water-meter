@@ -11,8 +11,19 @@ substitutions:
 esphome:
   name: $devicename
   friendly_name: $friendname
+  # Raw-shot capture publisher lives in this header — keeps the JSON
+  # builder and chunked MQTT emit out of the YAML so the lambdas stay
+  # readable. See the file for schema versioning + buffer sizing.
+  includes:
+    - coffee_raw_capture.h
   platformio_options:
     board_build.flash_mode: dio       # required by the SensorLib QMI8658 backend
+    # LittleFS depends on FS (vfs_api.h) — without explicit lib_deps
+    # PlatformIO doesn't propagate FS's include path into LittleFS's
+    # compile unit. Listing both here forces deep-resolve.
+    lib_deps:
+      - FS
+      - LittleFS
     # Custom partition layout — gives ~200 KB more app space per OTA slot
     # (reclaims unused flash at the chip's tail). Bypassing ESPHome's
     # esp32: partitions: config because under Arduino, ESPHome rewrites
@@ -31,32 +42,48 @@ esphome:
       # espresso machine near the rotary pump, so kitchen noise is rejected
       # by physical decoupling and what's left is real pump activity.
       #
-      # Register choices for a rotary pump (motor + vane head, signature
-      # 100-300 Hz blade-pass + harmonics, low absolute amplitude):
-      #   CTRL_REG1 (0x20) = 0x77   ODR=400 Hz, all axes enabled, normal mode
+      # Sample rate strategy: chip runs at 100 Hz ODR (Nyquist-comfortable
+      # for the 50 Hz mains-driven pump envelope) and writes into its
+      # built-in 32-deep FIFO in stream mode. The polling lambda drains
+      # the FIFO each tick, capturing every single sample the chip produced
+      # since the last poll. With ~12 Hz lambda cadence × ~8 samples/poll =
+      # ~100 samples/sec captured. Pre-FIFO version polled at 12 Hz and
+      # discarded 88 of every 100 samples the chip produced.
+      #
+      # Register choices:
+      #   CTRL_REG1 (0x20) = 0x57   ODR=100 Hz, all axes enabled, normal mode
       #   CTRL_REG2 (0x21) = 0x28   HPM=00 (normal, reset on REFERENCE
       #                              read), HPCF=10 (cutoff = ODR/9 ≈
-      #                              44 Hz at 400 Hz ODR), FDS=1 (HPF
+      #                              11 Hz at 100 Hz ODR), FDS=1 (HPF
       #                              applied to output data).
       #                              Hardware-level rejection of footstep /
-      #                              floor-thump frequencies before we ever
-      #                              see them.
+      #                              floor-thump frequencies (1-10 Hz).
       #   CTRL_REG4 (0x23) = 0x88   BDU=1, FS=00 (±2 g full scale), HR=1
       #                              (12-bit high-resolution mode, 1 mg/LSB)
+      #   CTRL_REG5 (0x24) = 0x40   FIFO_EN=1 (enable FIFO unit)
+      #   FIFO_CTRL_REG (0x2E) = 0x80  Stream mode (rolling 32-sample
+      #                              buffer; oldest overwritten when full)
       # Ignore-failures so a missing accelerometer doesn't brick boot.
       - lambda: |-
           ESP_LOGI("lis3dh", "configuring at 0x19 on bus_external");
           auto bus = id(bus_external);
-          // CTRL_REG1 = 0x77 — ODR=400 Hz, all axes, normal-power.
-          uint8_t cr1[] = {0x20, 0x77};
+          // CTRL_REG1 = 0x57 — ODR=100 Hz, all axes, normal-power.
+          uint8_t cr1[] = {0x20, 0x57};
           bus->write(0x19, cr1, 2);
-          // CTRL_REG2 = 0x28 — HPM=00, HPCF=10 (~44 Hz cutoff at 400 Hz
+          // CTRL_REG2 = 0x28 — HPM=00, HPCF=10 (~11 Hz cutoff at 100 Hz
           // ODR), FDS=1 (apply HPF to output data registers).
           uint8_t cr2[] = {0x21, 0x28};
           bus->write(0x19, cr2, 2);
           // CTRL_REG4 = 0x88 — BDU=1, ±2 g, HR=12-bit (1 mg/LSB).
           uint8_t cr4[] = {0x23, 0x88};
           bus->write(0x19, cr4, 2);
+          // CTRL_REG5 = 0x40 — enable FIFO unit (FIFO_EN bit).
+          uint8_t cr5[] = {0x24, 0x40};
+          bus->write(0x19, cr5, 2);
+          // FIFO_CTRL_REG (0x2E) = 0x80 — stream mode (FM=10b), no
+          // watermark threshold (we'll poll FSS each drain).
+          uint8_t fc[] = {0x2E, 0x80};
+          bus->write(0x19, fc, 2);
           // Read REFERENCE (0x26) once to zero the HPF.
           uint8_t reg_ref = 0x26, ref_byte = 0;
           bus->write(0x19, &reg_ref, 1, false);
@@ -65,7 +92,57 @@ esphome:
           uint8_t reg_who = 0x0F, whoami = 0;
           bus->write(0x19, &reg_who, 1, false);
           bus->read(0x19, &whoami, 1);
-          ESP_LOGI("lis3dh", "WHO_AM_I=0x%02X (expect 0x33)", whoami);
+          ESP_LOGI("lis3dh", "WHO_AM_I=0x%02X (expect 0x33), FIFO stream mode armed",
+                   whoami);
+      # Allocate the raw-shot capture ring buffers in PSRAM. Doing this
+      # in on_boot (rather than as static arrays) keeps DRAM free for
+      # LVGL/WiFi/BLE; PSRAM has 2 MB and we use ~50 KB. heap_caps_malloc
+      # with MALLOC_CAP_SPIRAM picks PSRAM directly. Failure is non-fatal:
+      # the lambdas null-check before writing, raw-capture just won't fire.
+      #
+      # Schema 2 (mag-only): dropped the per-axis x/y/z buffers because
+      # the sensor is fixed-mounted; per-axis decomposition adds no
+      # information. Trade-off: 14 B/sample → 8 B/sample, freed budget
+      # spent on a larger time window (5000 entries × 10 ms = 50 s at
+      # 100 Hz, vs 1500 × 50 ms = 75 s at the old 20 Hz target rate).
+      - lambda: |-
+          const size_t ACCEL_N = 5000;
+          const size_t WEIGHT_N = 600;
+          const size_t EVENTS_N = 64;
+          const size_t GAP_N = 32;
+          id(accel_ring_ts)   = (uint32_t*) heap_caps_malloc(ACCEL_N * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+          id(accel_ring_mag)  = (float*)    heap_caps_malloc(ACCEL_N * sizeof(float),    MALLOC_CAP_SPIRAM);
+          id(weight_ring_ts)  = (uint32_t*) heap_caps_malloc(WEIGHT_N * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+          id(weight_ring_g)   = (float*)    heap_caps_malloc(WEIGHT_N * sizeof(float),    MALLOC_CAP_SPIRAM);
+          id(weight_ring_flow)= (float*)    heap_caps_malloc(WEIGHT_N * sizeof(float),    MALLOC_CAP_SPIRAM);
+          id(events_ts)       = (uint32_t*) heap_caps_malloc(EVENTS_N * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+          id(events_type)     = (uint8_t*)  heap_caps_malloc(EVENTS_N * sizeof(uint8_t),  MALLOC_CAP_SPIRAM);
+          id(events_v)        = (float*)    heap_caps_malloc(EVENTS_N * sizeof(float),    MALLOC_CAP_SPIRAM);
+          // Capture-diagnostics gap ring — small, lifetime-rolling.
+          // Zero-init so the JSON builder can identify uninitialised
+          // slots by ts == 0 and skip them; heap_caps_malloc doesn't
+          // zero memory by default.
+          id(lis3dh_gap_ring_ts) = (uint32_t*) heap_caps_calloc(GAP_N, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+          id(lis3dh_gap_ring_ms) = (uint16_t*) heap_caps_calloc(GAP_N, sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+          bool ok = id(accel_ring_ts) && id(accel_ring_mag)
+                 && id(weight_ring_ts) && id(weight_ring_g) && id(weight_ring_flow)
+                 && id(events_ts) && id(events_type) && id(events_v)
+                 && id(lis3dh_gap_ring_ts) && id(lis3dh_gap_ring_ms);
+          ESP_LOGI("rawcap",
+                   "PSRAM ring buffers: accel=%uB weight=%uB events=%uB gap=%uB %s",
+                   (unsigned)(ACCEL_N * (sizeof(uint32_t)+sizeof(float))),
+                   (unsigned)(WEIGHT_N * (sizeof(uint32_t)+2*sizeof(float))),
+                   (unsigned)(EVENTS_N * (sizeof(uint32_t)+sizeof(uint8_t)+sizeof(float))),
+                   (unsigned)(GAP_N * (sizeof(uint32_t)+sizeof(uint16_t))),
+                   ok ? "OK" : "ALLOC FAILED — raw capture disabled");
+      # Mount the LittleFS shot archive partition. After OTA only, this
+      # mounts the legacy 60 KB SPIFFS slot (enough for ~3-5 flushes).
+      # After USB-flash with the updated partitions.csv, mounts the
+      # full 4 MB "shots" partition (~80 real shots). See
+      # coffee_raw_capture.h:persist_init for the fallback logic.
+      - lambda: |-
+          coffee_telemetry::persist_init();
+          coffee_telemetry::persist_setup_http(id(shot_archive_web));
 
 # Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
@@ -128,9 +205,143 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  # Repurposed mid-shot as "last significant weight rise time" — the
-  # scale-driven settling timer counts from this.
-  - id: pump_off_ms
+  # First detectable weight rise during EXTRACT (g > 0.5). Used at
+  # finalise to compute dwell_ms = first_drop_ms − shot_start_ms.
+  # Reset to 0 at IDLE→EXTRACT.
+  - id: first_drop_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Most recent weight-INCREASING sample during EXTRACT or AFTER_DRIP.
+  # Marks when the last drop hit the cup. Dashboard derives
+  # after_drip_s = (last_drop_ms − pump_off_ms) / 1000. Reset at
+  # IDLE→EXTRACT.
+  - id: last_drop_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # ──── Raw shot capture (continuous PSRAM ring buffers) ────
+  # Three always-rolling ring buffers capture every accel sample, every
+  # weight notify, and every state-machine event. At shot finalisation,
+  # the slice falling within [shot_start − 10 s, shot_end + 5 s] is
+  # published to coffee/shot/raw/<id> as chunked JSON for offline
+  # analysis. Live behaviour is unchanged — these are pure observers.
+  #
+  # Allocated in on_boot via heap_caps_malloc(MALLOC_CAP_SPIRAM) — at
+  # ~50 KB total they'd eat 16% of the DRAM budget; PSRAM has 2 MB to
+  # spare. nullptr guards on every access in case PSRAM init fails
+  # (only seen in one bad-flash case but cheap to defend against).
+  #
+  # Sizing:
+  #   accel  5000 × 8 B = 40 KB → 50 s at 100 Hz FIFO drain rate
+  #   weight  600 × 12 B = 7.2 KB → 60 s at ~10 Hz Acaia notify rate
+  #   events   64 ×  9 B = 0.6 KB → ~50 transitions per shot is plenty
+  # Magnitude only — sensor is fixed-mounted so per-axis is irrelevant
+  # for analysis; cuts ring size 14B → 8B per sample (-40% RAM, smaller
+  # JSON files on disk).
+  - id: accel_ring_ts
+    type: 'uint32_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: accel_ring_mag
+    type: 'float*'
+    initial_value: 'nullptr'
+    restore_value: false
+  # Write index wraps mod 5000. Count saturates at 5000 (used only to
+  # know whether the ring is fully populated, for slicing at emit time).
+  - id: accel_ring_widx
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+  - id: accel_ring_count
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+
+  - id: weight_ring_ts
+    type: 'uint32_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: weight_ring_g
+    type: 'float*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: weight_ring_flow
+    type: 'float*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: weight_ring_widx
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+  - id: weight_ring_count
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+
+  # Events log — per-shot, reset at IDLE→EXTRACT. Type codes documented
+  # next to the writes (search for "events log type:"). Value field is
+  # context-dependent (weight in grams for drop events, new state for
+  # state-machine events, NaN for valueless events like pump_on).
+  - id: events_ts
+    type: 'uint32_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: events_type
+    type: 'uint8_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: events_v
+    type: 'float*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: events_count
+    type: uint8_t
+    initial_value: '0'
+    restore_value: false
+
+  # ──── LIS3DH capture diagnostics ────
+  # Lifetime-cumulative counters + a small ring of recent lambda gaps so
+  # we can prove out whether dropouts are FIFO overflow (chip kept up,
+  # we lost samples on read) vs lambda starvation (chip kept producing
+  # but main loop didn't fire the poll). Emitted in each shot's raw
+  # JSON under accel.diagnostics — no listener scripts required to see
+  # what's happening during a flush.
+  - id: lis3dh_overruns_total
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+  - id: lis3dh_max_fss
+    type: uint8_t
+    initial_value: '0'
+    restore_value: false
+  - id: lis3dh_gap_count_total
+    type: uint16_t
+    initial_value: '0'
+    restore_value: false
+  # 32-entry ring of recent gaps > 30 ms. Storing absolute device millis()
+  # so the publisher can filter to the shot window. Wraps mod 32 — older
+  # gaps overwritten when ring fills.
+  - id: lis3dh_gap_ring_ts
+    type: 'uint32_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: lis3dh_gap_ring_ms
+    type: 'uint16_t*'
+    initial_value: 'nullptr'
+    restore_value: false
+  - id: lis3dh_gap_widx
+    type: uint8_t
+    initial_value: '0'
+    restore_value: false
+
+  # Captured live (pre-retrospective-override) pump_off_ms so the
+  # raw-shot publisher can compute its post-shot window from the upper
+  # bound of activity — not from the retro-overridden value (which is
+  # potentially seconds earlier and would truncate the post-burst tail
+  # we want for analysis). Set in the AFTER_DRIP→DONE finalise lambda
+  # right before the retro scan runs; consumed by publish_shot_raw.
+  - id: live_pump_off_ms_for_window
     type: uint32_t
     initial_value: '0'
     restore_value: false
@@ -167,33 +378,14 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  # LIS3DH-detected canonical falling edge — set when a SUSTAINED
-  # pump-engage period ends (the engage lasted ≥ MIN_ENGAGE_FOR_PUMP_OFF_MS
-  # before disengaging). Filters out short-duration disengage events
-  # caused by post-shot mechanical settling, cup placement on the drip
-  # tray, or lever-spring spin-down resonance — none of which are real
-  # pump-off events but all of which can briefly trip the chip's
-  # sustain window from "above engage" → "below disengage" → "above
-  # engage" again within a second or two of the actual pump shutting
-  # down. We additionally lock this to the FIRST qualified falling edge
-  # per shot via pump_off_locked, so a second legitimate pump cycle
-  # (e.g. user flushes the grouphead immediately after the pull) doesn't
-  # overwrite the real shot's pump_off.
+  # LIS3DH-detected falling edge — set on every pump→idle transition.
+  # Drives the EXTRACT→AFTER_DRIP state transition AND populates the
+  # pump_off_at_ms field in shot/end MQTT. Spurious post-shot mechanical
+  # resonance can't corrupt this because once we're in AFTER_DRIP a
+  # subsequent re-engage doesn't drop us back into EXTRACT.
   - id: last_pump_off_ms
     type: uint32_t
     initial_value: '0'
-    restore_value: false
-  # Tracks when the current pump-engage period started. Used to compute
-  # engage duration on the disengage transition.
-  - id: pump_engage_start_ms
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
-  # Once a qualified pump_off is recorded for this shot, lock it.
-  # Reset to false at IDLE→EXTRACT transition.
-  - id: pump_off_locked
-    type: bool
-    initial_value: 'false'
     restore_value: false
   # Latest accelerometer magnitude (g), HPF'd. Read by a template sensor
   # so the web UI shows a live numeric value during tuning.
@@ -202,10 +394,17 @@ globals:
     initial_value: '0.0f'
     restore_value: false
   # Updated whenever the LIS3DH read lambda completes a successful I²C
-  # transaction. Used by the laser icon as a combined "external bus
-  # sensors are live" indicator and by the READY subtitle predicate.
-  # Stale → icon goes red, READY drops.
+  # transaction. Used by the sensors icon as one component of the
+  # combined "external bus sensors are live" indicator and by the READY
+  # subtitle predicate. Stale → icon goes red, READY drops.
   - id: last_lis3dh_read_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  # Updated whenever the RCWL ultrasonic state machine reads a fresh
+  # valid distance. Same role as last_lis3dh_read_ms — feeds the
+  # sensors icon and READY predicate.
+  - id: last_ultrasonic_read_ms
     type: uint32_t
     initial_value: '0'
     restore_value: false
@@ -384,6 +583,13 @@ mqtt:
           snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
           return buf;
 
+# Explicit id so the on_boot lambda can grab the underlying
+# AsyncWebServer instance to register custom /shots routes (see
+# coffee_raw_capture.h:persist_setup_http). web_server: AUTO_LOADs
+# web_server_base; declaring it ourselves just pins a known id.
+web_server_base:
+  id: shot_archive_web
+
 web_server:
   port: 80
   version: 3
@@ -491,8 +697,22 @@ acaia:
   # was stable — i.e. it's NOT a real shot. Abort cleanly.
   on_tare:
     - lambda: |-
-        if (id(shot_state) == 2) {
-          ESP_LOGI("shot", "ABORT (Acaia tare event during EXTRACTING)");
+        // Manual or auto-tare during a live shot OR during after-drip
+        // settle = explicit "this isn't a real shot" signal; abort
+        // cleanly. Outside those states (idle, DONE display) the
+        // tare is just normal scale handling, no action.
+        uint8_t st = id(shot_state);
+        // events log type: 6 = acaia_tare, value = current state (for
+        // post-hoc context — was this during a shot or just a zero?).
+        if (id(events_ts) != nullptr && id(events_count) < 64) {
+          uint8_t ec = id(events_count);
+          id(events_ts)[ec]   = millis();
+          id(events_type)[ec] = 6;
+          id(events_v)[ec]    = (float) st;
+          id(events_count)    = ec + 1;
+        }
+        if (st == 2 || st == 3) {
+          ESP_LOGI("shot", "ABORT (Acaia tare event in state=%u)", st);
           char buf[160];
           snprintf(buf, sizeof(buf),
             "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"acaia_tare\"}",
@@ -500,7 +720,7 @@ acaia:
           id(mqtt_client).publish("coffee/shot/end", buf);
           id(shot_state) = 0;
         } else {
-          ESP_LOGD("acaia", "tare event (state=%u)", id(shot_state));
+          ESP_LOGD("acaia", "tare event (state=%u)", st);
         }
   # Auto-start: the Acaia's internal algorithm (or user button press)
   # marking "scale considers a shot to have started". Useful as a
@@ -511,6 +731,14 @@ acaia:
         id(last_acaia_start_ms) = millis();
         id(last_acaia_start_weight_g) = std::isnan(x) ? 0.0f : x;
         ESP_LOGI("acaia", "BUTTON START w=%.2fg", x);
+        // events log type: 7 = acaia_start, value = weight_g at trigger.
+        if (id(events_ts) != nullptr && id(events_count) < 64) {
+          uint8_t ec = id(events_count);
+          id(events_ts)[ec]   = millis();
+          id(events_type)[ec] = 7;
+          id(events_v)[ec]    = std::isnan(x) ? 0.0f : x;
+          id(events_count)    = ec + 1;
+        }
   # Auto-stop: the Acaia's "shot is done" event. Authoritative
   # last-drop time + weight, populated for the shot/end MQTT payload.
   on_button_stop:
@@ -518,6 +746,14 @@ acaia:
         id(last_acaia_stop_ms) = millis();
         id(last_acaia_stop_weight_g) = std::isnan(x) ? 0.0f : x;
         ESP_LOGI("acaia", "BUTTON STOP w=%.2fg", x);
+        // events log type: 8 = acaia_stop, value = weight_g at trigger.
+        if (id(events_ts) != nullptr && id(events_count) < 64) {
+          uint8_t ec = id(events_count);
+          id(events_ts)[ec]   = millis();
+          id(events_type)[ec] = 8;
+          id(events_v)[ec]    = std::isnan(x) ? 0.0f : x;
+          id(events_count)    = ec + 1;
+        }
 
 # Tap / double-tap / long-press are computed from touch durations in the
 # on_touch / on_release handlers — the CST816 only reports raw events.
@@ -717,16 +953,17 @@ interval:
                 bool wifi_ok  = WiFi.isConnected();
                 bool mqtt_ok  = id(mqtt_client).is_connected();
                 uint32_t now_ms2 = millis();
-                // "Sensors" check matches the laser icon: both the laser
-                // and the LIS3DH must be reading fresh.
-                bool laser_ok = id(last_laser_publish_ms) > 0
-                             && (now_ms2 - id(last_laser_publish_ms)) < 5000;
+                // Match the sensors icon: LIS3DH and ultrasonic must
+                // both be reading fresh. Laser is optional and not
+                // checked.
                 bool accel_ok = id(last_lis3dh_read_ms) > 0
                              && (now_ms2 - id(last_lis3dh_read_ms)) < 5000;
+                bool us_ok    = id(last_ultrasonic_read_ms) > 0
+                             && (now_ms2 - id(last_ultrasonic_read_ms)) < 5000;
                 bool ble_blue = id(lunar_ble).connected()
                              && id(last_weight_notif_ms) > 0
                              && (now_ms2 - id(last_weight_notif_ms)) <= 30000;
-                if (wifi_ok && mqtt_ok && laser_ok && accel_ok && ble_blue) {
+                if (wifi_ok && mqtt_ok && accel_ok && us_ok && ble_blue) {
                   snprintf(buf, sizeof(buf), "READY");
                 } else if (id(last_shot_weight_g_persist) > 0.0f) {
                   snprintf(buf, sizeof(buf), "%.1fg  %.0fs",
@@ -745,10 +982,22 @@ interval:
               snprintf(buf, sizeof(buf), "%.1fs  %.1fg/s",
                        elapsed, id(latest_flow_g_s));
             } else { // 4 = DONE
-              float duration = (id(pump_off_ms) - id(shot_start_ms)) / 1000.0f;
-              float avg_flow = (duration > 0.01f)
-                  ? id(final_shot_weight_g) / duration : 0.0f;
-              snprintf(buf, sizeof(buf), "%.1fs  %.1fg/s", duration, avg_flow);
+              float duration = (id(last_pump_off_ms) - id(shot_start_ms)) / 1000.0f;
+              // Grind advice based on duration alone. Dose comes from
+              // the GBW grinder and is backfilled dashboard-side, so
+              // brew ratio isn't available on-device. Duration alone is
+              // good enough as a hint for the next shot:
+              //   < 22 s → too fast, grind finer for more resistance
+              //   22-32 s → in the standard barista target window
+              //   > 32 s → too slow, grind coarser
+              // Wrong on intentional outliers (ristretto/lungo) but right
+              // most of the time. Replace if a smarter verdict ever lands
+              // dashboard-side and gets pushed back to the firmware.
+              const char *advice;
+              if (duration < 22.0f)      advice = "FINER";
+              else if (duration > 32.0f) advice = "COARSER";
+              else                       advice = "GOOD";
+              snprintf(buf, sizeof(buf), "%.1fs  %s", duration, advice);
             }
             return buf;
       - lvgl.label.update:
@@ -777,21 +1026,23 @@ interval:
       - lvgl.label.update:
           id: status_sensors
           text_color: !lambda |-
-            // Combined health for both sensors on bus_external (the
-            // laser AND the LIS3DH accelerometer share this icon since
-            // they share the bus and a failure mode of either typically
-            // implicates the wiring rather than just one chip). Either
-            // stale → icon goes red.
+            // Combined health for the bus_external sensors that the
+            // device actually depends on: LIS3DH accelerometer (pump
+            // detection — drives shot start/end) and RCWL ultrasonic
+            // (water level — drives the dial).
             //
-            // Laser healthy = publishing (any value, NaN included —
-            // dead-zone NaN counts as alive). Accel healthy = read
-            // lambda completed an I²C transaction within 5 s.
+            // The VL53L1X laser is no longer required (ultrasonic
+            // replaced it). If the laser is plugged in it'll publish
+            // alongside but isn't part of this health check.
+            //
+            // LIS3DH healthy = ESPHome I²C transaction completed within
+            // 5 s. Ultrasonic healthy = same.
             uint32_t now = millis();
-            uint32_t last_laser = id(last_laser_publish_ms);
             uint32_t last_accel = id(last_lis3dh_read_ms);
-            if (last_laser == 0 || last_accel == 0)
+            uint32_t last_us    = id(last_ultrasonic_read_ms);
+            if (last_accel == 0 || last_us == 0)
               return lv_color_hex(0x404048);                       // gray = booting
-            if ((now - last_laser) > 5000 || (now - last_accel) > 5000)
+            if ((now - last_accel) > 5000 || (now - last_us) > 5000)
               return lv_color_hex(0xE84A5F);                       // red = one or both silent
             return lv_color_hex(0x5BC97A);                         // green = both alive
       - lvgl.label.update:
@@ -825,104 +1076,283 @@ interval:
                   snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
                   return std::string(buf);
 
-  # LIS3DH pump detection @ 50 Hz. Reads the chip's hardware-HPF'd
-  # accel via raw I²C (Wire1 = bus_external on this Waveshare wiring),
-  # computes magnitude, and runs a 50-sample (1 s) sliding-window
-  # sustain check with hysteresis. The HPF (configured at boot,
-  # ~44 Hz cutoff) physically removes gravity + footstep frequencies
-  # before output, so the magnitude here is essentially "how much is
-  # this thing vibrating in the audio band right now".
+  # LIS3DH pump detection — FIFO drain at ~12 Hz (50 ms target interval,
+  # actually ~80 ms due to main-loop jitter). Chip ODR is 100 Hz, with
+  # the built-in 32-deep FIFO buffering samples between drains. Each
+  # tick reads FIFO_SRC to learn how many samples are queued, then
+  # bursts that many × 6-byte reads from OUT_X_L (auto-increment).
+  # Result: every sample the chip produced is captured (no drops in
+  # normal operation; OVRN_FIFO bit caught + logged if a drain is too
+  # slow and FIFO wraps).
   #
-  # 50 Hz polling under-samples the rotary pump's 100-300 Hz signature
-  # but aliasing preserves total band-energy (Parseval) — amplitude
-  # detection still works, just at folded frequencies. If detection
-  # turns out flaky, escalate to 200 Hz polling and / or LIS3DH FIFO
-  # mode, but try the simple thing first.
+  # Live pump detection still runs once per tick on the LATEST sample
+  # in the drained burst — that's what the Schmitt-trigger streak
+  # counter consumes. Capture is independent: ALL drained samples land
+  # in the ring buffer for offline analysis.
   - interval: 50ms
     then:
       - lambda: |-
-          // Read 6 bytes from OUT_X_L (0x28) with auto-increment (high bit
-          // set) via the ESPHome I²C bus driver. Wire1 is NOT mapped to
-          // bus_external on this build — use id(bus_external) directly.
+          // Diagnostic: track lambda-fire cadence. Every gap > 30 ms
+          // gets a slot in the rolling gap ring so we can correlate
+          // dropouts with shot timing. Threshold of 30 ms (vs target
+          // 50 ms) catches drift; a "gap > 50 ms" means we missed at
+          // least one tick.
+          {
+            static uint32_t last_fire_ms_local = 0;
+            uint32_t fire_now = millis();
+            if (last_fire_ms_local != 0) {
+              uint32_t gap = fire_now - last_fire_ms_local;
+              if (gap > 30) {
+                if (id(lis3dh_gap_count_total) < 65000) {
+                  id(lis3dh_gap_count_total)++;
+                }
+                if (id(lis3dh_gap_ring_ts) != nullptr
+                    && id(lis3dh_gap_ring_ms) != nullptr) {
+                  uint8_t widx = id(lis3dh_gap_widx);
+                  id(lis3dh_gap_ring_ts)[widx] = fire_now;
+                  id(lis3dh_gap_ring_ms)[widx] = gap > 65000 ? 65000 : (uint16_t) gap;
+                  id(lis3dh_gap_widx) = (widx + 1) % 32;
+                }
+              }
+            }
+            last_fire_ms_local = fire_now;
+          }
+
           auto bus = id(bus_external);
-          uint8_t reg = 0x28 | 0x80;
-          uint8_t buf[6] = {0};
-          if (bus->write(0x19, &reg, 1, false) != i2c::ERROR_OK) {
+
+          // Step 1: read FIFO_SRC_REG (0x2F) to learn FSS (sample count
+          // queued) and check OVRN_FIFO (overflow bit, latched since
+          // last read).
+          uint8_t reg_src = 0x2F;
+          uint8_t fifo_src = 0;
+          if (bus->write(0x19, &reg_src, 1, false) != i2c::ERROR_OK) {
             static uint32_t last_err_log = 0;
             uint32_t nm = millis();
             if (nm - last_err_log > 5000) {
               last_err_log = nm;
-              ESP_LOGW("pump", "I2C write to 0x19 failed");
+              ESP_LOGW("pump", "I2C write to 0x19 failed (FIFO_SRC)");
             }
             return;
           }
-          if (bus->read(0x19, buf, 6) != i2c::ERROR_OK) return;
-          // Both transactions succeeded — chip is alive, stamp freshness.
+          if (bus->read(0x19, &fifo_src, 1) != i2c::ERROR_OK) return;
+          // FSS bits[4:0] = sample count (0-31; 31 means "31 unread + the
+          // one currently being filled" per datasheet, capped at FIFO depth).
+          uint8_t fss = fifo_src & 0x1F;
+          // Track largest FSS seen (lifetime). If this saturates near 31,
+          // we're routinely close to FIFO capacity → drain cadence is
+          // marginal even when not fully overrunning.
+          if (fss > id(lis3dh_max_fss)) id(lis3dh_max_fss) = fss;
+          // OVRN_FIFO bit[6] = the FIFO filled completely between drains
+          // and one sample was overwritten (lost). Throttled-log only.
+          if (fifo_src & 0x40) {
+            if (id(lis3dh_overruns_total) < 65000) {
+              id(lis3dh_overruns_total)++;
+            }
+            static uint32_t last_ovrn_log = 0;
+            uint32_t nm = millis();
+            if (nm - last_ovrn_log > 1000) {
+              last_ovrn_log = nm;
+              ESP_LOGW("pump", "FIFO overrun (drain too slow; samples lost)");
+            }
+          }
+          // Mark chip alive even if FIFO was empty.
           id(last_lis3dh_read_ms) = millis();
+          if (fss == 0) return;
 
-          // 12-bit signed left-justified in 16-bit; >>4 to right-align.
-          // ±2 g full-scale, HR mode = 1 mg/LSB.
-          int16_t xr = (int16_t)((buf[1] << 8) | buf[0]);
-          int16_t yr = (int16_t)((buf[3] << 8) | buf[2]);
-          int16_t zr = (int16_t)((buf[5] << 8) | buf[4]);
-          float ax = (xr >> 4) * 0.001f;
-          float ay = (yr >> 4) * 0.001f;
-          float az = (zr >> 4) * 0.001f;
-          float mag = sqrtf(ax*ax + ay*ay + az*az);
+          // Step 2: burst-read fss × 6 bytes from OUT_X_L (0x28).
+          // Auto-increment (bit 7) walks the register pointer through the
+          // FIFO so a single read transaction returns all queued samples
+          // contiguously.
+          uint8_t reg_data = 0x28 | 0x80;
+          if (bus->write(0x19, &reg_data, 1, false) != i2c::ERROR_OK) return;
+          uint8_t buf[32 * 6];   // worst case (FIFO is 32 deep)
+          if (bus->read(0x19, buf, fss * 6) != i2c::ERROR_OK) return;
 
-          // Sliding-window sustain.
-          static const uint8_t WIN_PUMP = 50;
-          static uint8_t hist[WIN_PUMP] = {0};
-          static uint8_t idx = 0;
-          float thresh = id(pump_threshold).state;
-          hist[idx] = (mag > thresh) ? 1 : 0;
-          idx = (idx + 1) % WIN_PUMP;
-          uint16_t above = 0;
-          for (uint8_t i = 0; i < WIN_PUMP; i++) above += hist[i];
+          // Step 3: process each sample. 12-bit signed left-justified in
+          // 16-bit; >>4 to right-align. ±2g full-scale, HR mode = 1 mg/LSB.
+          // Back-stamp timestamps assuming the LATEST sample (last in the
+          // burst) was acquired at "now", with earlier samples spaced
+          // 10ms back per the chip's 100 Hz ODR.
+          //
+          // PER-SAMPLE Schmitt-trigger pump detection on a 100 ms RMS
+          // ENVELOPE (not raw HPF mag). Two reasons:
+          //
+          //   1) Per-sample (vs per-lambda-fire) advances streak counters
+          //      every 10 ms. Pump-on detection now fires within ~40 ms
+          //      of pump engaging (was ~400 ms because old code only used
+          //      the latest FIFO sample once per lambda fire).
+          //
+          //   2) Envelope-based (vs raw-sample) gives a stable amplitude
+          //      curve that threshold logic can reliably operate on. The
+          //      raw HPF'd 100 Hz signal oscillates rapidly during steady
+          //      pump operation (samples bouncing 0.005 → 0.300 g) — raw
+          //      threshold logic mis-fires constantly. The 100 ms RMS
+          //      envelope smooths this into the ~10 Hz amplitude curve
+          //      that physically corresponds to pump intensity.
+          //
+          // Live detection accuracy: pump_on within ~40 ms; pump_off
+          // ~300-500 ms after lever close (300 ms confirm + envelope
+          // catching up to floor). The retrospective scan at shot
+          // finalise overrides last_pump_off_ms with an envelope-decline
+          // detection that's accurate to ~50 ms (see AFTER_DRIP→DONE
+          // block) — that's the canonical pump_off in shot/end MQTT.
+          uint32_t now = millis();
+          float mag = 0.0f;       // raw HPF mag (latest sample) — for diag
+          float envelope = 0.0f;  // RMS envelope (latest sample) — Schmitt input
 
-          uint16_t engage    = (uint16_t) id(pump_engage_count).state;
-          uint16_t disengage = engage / 3;
-          bool was_on = id(pump_running);
-          bool now_on = was_on ? (above > disengage) : (above >= engage);
+          // 100 ms RMS envelope = sqrt(mean(mag² over last 10 samples)).
+          // Maintained incrementally via circular buffer of mag² values
+          // and running sum to avoid per-sample multi-iteration cost.
+          static float    rms_buf[10] = {0.0f};
+          static uint8_t  rms_idx = 0;
+          static uint8_t  rms_filled = 0;     // saturates at 10
+          static float    rms_sum_sq = 0.0f;
 
-          if (now_on != was_on) {
-            id(pump_running) = now_on;
-            id(pump_running_bs).publish_state(now_on);
-            uint32_t now = millis();
-            if (now_on) {
-              id(pump_on_ms) = now;
-              id(pump_engage_start_ms) = now;
-              ESP_LOGI("pump", "ON  count=%u/%u mag=%.4f thresh=%.4f",
-                       above, WIN_PUMP, mag, thresh);
+          // Per-sample Schmitt-trigger streak counters (advanced every
+          // 10 ms, NOT every 100 ms lambda fire). Engage at 4 samples
+          // (40 ms) of envelope > engage_thresh. Disengage at 30 samples
+          // (300 ms) of envelope < dis_thresh — long enough to ignore
+          // the natural amplitude dips during pump steady-state, short
+          // enough to fire well before the 5 s AFTER_DRIP timeout.
+          static uint16_t above_streak = 0;
+          static uint16_t below_streak = 0;
+
+          float engage_thresh = id(pump_threshold).state;        // 0.020
+          float dis_thresh    = engage_thresh * 0.5f;            // 0.010
+
+          for (uint8_t i = 0; i < fss; i++) {
+            uint8_t *p = &buf[i * 6];
+            int16_t xr = (int16_t)((p[1] << 8) | p[0]);
+            int16_t yr = (int16_t)((p[3] << 8) | p[2]);
+            int16_t zr = (int16_t)((p[5] << 8) | p[4]);
+            float ax = (xr >> 4) * 0.001f;
+            float ay = (yr >> 4) * 0.001f;
+            float az = (zr >> 4) * 0.001f;
+            mag = sqrtf(ax*ax + ay*ay + az*az);
+
+            // Per-sample timestamp (back-stamped from "now" at 10 ms
+            // intervals; oldest sample of burst at i=0, newest at i=fss-1).
+            uint32_t ts = now - (uint32_t)((fss - 1 - i) * 10);
+
+            // Update RMS envelope incrementally
+            float mag_sq = mag * mag;
+            rms_sum_sq -= rms_buf[rms_idx];
+            rms_buf[rms_idx] = mag_sq;
+            rms_sum_sq += mag_sq;
+            rms_idx = (rms_idx + 1) % 10;
+            if (rms_filled < 10) rms_filled++;
+            envelope = sqrtf(rms_sum_sq / (float) rms_filled);
+
+            // Write raw mag to ring buffer (continuous capture).
+            // Schema 2 stores raw mag; envelope is recomputed by the
+            // retro scan + offline analysis from the same raw stream.
+            if (id(accel_ring_ts) != nullptr) {
+              uint16_t widx = id(accel_ring_widx);
+              id(accel_ring_ts)[widx]  = ts;
+              id(accel_ring_mag)[widx] = mag;
+              widx = (widx + 1) % 5000;
+              id(accel_ring_widx) = widx;
+              if (id(accel_ring_count) < 5000) id(accel_ring_count)++;
+            }
+
+            // Per-sample Schmitt on ENVELOPE
+            if (envelope > engage_thresh) {
+              if (above_streak < 65000) above_streak++;
+              below_streak = 0;
+            } else if (envelope < dis_thresh) {
+              if (below_streak < 65000) below_streak++;
+              above_streak = 0;
+            }
+            // else: grey zone, both counters hold
+
+            bool was_on = id(pump_running);
+            bool now_on;
+            if (was_on) {
+              now_on = !(below_streak >= 30);    // disengage: 300 ms below floor
             } else {
-              // Only treat this falling edge as a real pump-off if the
-              // engage period was sustained for at least 10 s — short
-              // engage→disengage cycles within a couple of seconds are
-              // post-shot mechanical resonance, not the actual pump
-              // shutting down. And once we've recorded the canonical
-              // pump_off for this shot, lock it so a subsequent flush
-              // doesn't overwrite.
-              const uint32_t MIN_ENGAGE_FOR_PUMP_OFF_MS = 10000;
-              uint32_t engage_dur = now - id(pump_engage_start_ms);
-              if (engage_dur >= MIN_ENGAGE_FOR_PUMP_OFF_MS
-                  && !id(pump_off_locked)) {
-                id(last_pump_off_ms) = now;
-                id(pump_off_locked) = true;
-                ESP_LOGI("pump", "OFF count=%u/%u (engage=%us, recorded)",
-                         above, WIN_PUMP, engage_dur / 1000);
+              now_on = (above_streak >= 4);      // engage: 40 ms above
+            }
+
+            if (now_on != was_on) {
+              id(pump_running) = now_on;
+              id(pump_running_bs).publish_state(now_on);
+              if (now_on) {
+                id(pump_on_ms) = ts;
+                ESP_LOGI("pump", "ON  env=%.4f mag=%.4f thresh=%.4f",
+                         envelope, mag, engage_thresh);
+                // Pump-on drives shot start. If we're IDLE, transition to
+                // EXTRACTING and emit shot/start.
+                if (id(shot_state) == 0) {
+                  id(shot_state) = 2;
+                  id(shot_start_ms) = ts;
+                  id(peak_weight_g) = 0.0f;
+                  id(peak_flow_g_s) = 0.0f;
+                  id(first_drop_ms) = 0;
+                  id(last_drop_ms) = 0;
+                  id(events_count) = 0;
+                  id(tank_pct_at_shot_start) = id(tank_pct).has_state()
+                    ? id(tank_pct).state : NAN;
+                  ESP_LOGI("shot", "START (pump_on, tank=%.0f%%)",
+                           id(tank_pct_at_shot_start));
+                  if (id(events_ts) != nullptr && id(events_count) < 64) {
+                    uint8_t ec = id(events_count);
+                    id(events_ts)[ec]   = ts;
+                    id(events_type)[ec] = 1;
+                    id(events_v)[ec]    = std::isnan(id(tank_pct_at_shot_start))
+                                          ? -1.0f : id(tank_pct_at_shot_start);
+                    id(events_count)    = ec + 1;
+                  }
+                  char mqtt_buf[160];
+                  snprintf(mqtt_buf, sizeof(mqtt_buf),
+                    "{\"shot_id\":\"%u\",\"tank_pct_at_start\":%.0f,"
+                    "\"device\":\"coffee-tank\"}",
+                    (unsigned) id(shot_start_ms),
+                    std::isnan(id(tank_pct_at_shot_start)) ? -1.0f
+                      : id(tank_pct_at_shot_start));
+                  id(mqtt_client).publish("coffee/shot/start", mqtt_buf);
+                }
+                // events log type: 2 = pump_on (envelope value at trigger)
+                if (id(events_ts) != nullptr && id(events_count) < 64) {
+                  uint8_t ec = id(events_count);
+                  id(events_ts)[ec]   = ts;
+                  id(events_type)[ec] = 2;
+                  id(events_v)[ec]    = envelope;
+                  id(events_count)    = ec + 1;
+                }
               } else {
-                ESP_LOGI("pump", "OFF count=%u/%u (engage=%us, ignored — %s)",
-                         above, WIN_PUMP, engage_dur / 1000,
-                         id(pump_off_locked) ? "already locked"
-                                             : "engage too brief");
+                id(last_pump_off_ms) = ts;
+                ESP_LOGI("pump", "OFF env=%.4f mag=%.4f thresh=%.4f",
+                         envelope, mag, dis_thresh);
+                // events log type: 3 = pump_off_live (envelope at trigger)
+                if (id(events_ts) != nullptr && id(events_count) < 64) {
+                  uint8_t ec = id(events_count);
+                  id(events_ts)[ec]   = ts;
+                  id(events_type)[ec] = 3;
+                  id(events_v)[ec]    = envelope;
+                  id(events_count)    = ec + 1;
+                }
+                // Pump-off drives shot end. EXTRACT → AFTER_DRIP, where
+                // we wait for the last drops to fall before finalising.
+                if (id(shot_state) == 2) {
+                  id(shot_state) = 3;
+                  ESP_LOGI("shot", "PUMP_OFF — entering after-drip");
+                  if (id(events_ts) != nullptr && id(events_count) < 64) {
+                    uint8_t ec = id(events_count);
+                    id(events_ts)[ec]   = ts;
+                    id(events_type)[ec] = 5;
+                    id(events_v)[ec]    = 3.0f;
+                    id(events_count)    = ec + 1;
+                  }
+                }
               }
             }
           }
 
-          // Expose live magnitude as a global so a template sensor can
-          // publish it for the web UI / diagnostics. Calibrate by
-          // watching it during ambient + pump-running and pick a
-          // threshold halfway between.
+          // Expose latest raw magnitude (NOT envelope) for the web UI
+          // calibration display. The user-visible "Live Pump Magnitude"
+          // sensor needs to match what the user sees on their oscilloscope-
+          // style threshold tuning, which is per-sample mag — not the
+          // detector's envelope.
           id(latest_pump_mag) = mag;
 
 
@@ -933,9 +1363,15 @@ interval:
   #   3) Read 3 bytes; the distance in MICROMETRES big-endian.
   # We can't block the main loop for 200 ms, so split across ticks:
   # state 0 = trigger, state 1 = cooldown (skip), state 2 = read +
-  # advance back to 0. At a 100 ms tick this gives one fresh reading
-  # every 300 ms (~3.3 Hz). Plenty for tank water level.
-  - interval: 100ms
+  # advance back to 0.
+  #
+  # Tick rate: 500 ms × 3 states = 1500 ms cycle (~0.66 Hz). Tank
+  # water level changes over MINUTES — 0.66 Hz is plenty. The previous
+  # 100 ms tick gave 3.3 Hz updates but caused I²C contention with
+  # the LIS3DH FIFO drain on the same bus_external, starving the
+  # accel polling lambda (gaps > 30 ms every ~100 ms — see
+  # accel.diagnostics in stored shot files for evidence).
+  - interval: 500ms
     then:
       - lambda: |-
           auto bus = id(bus_external);
@@ -948,12 +1384,15 @@ interval:
             }
             // Stay in state 0 on failure → retry next tick.
           } else if (state == 1) {
-            // Cooldown — wait one tick (100 ms) before reading.
+            // Cooldown — wait one tick (500 ms) before reading. Way
+            // more than the chip needs (~70-200 ms), but harmless.
             id(ultrasonic_state) = 2;
           } else {
             // Read 3 bytes.
             uint8_t buf[3] = {0};
             if (bus->read(0x57, buf, 3) == i2c::ERROR_OK) {
+              // Successful I²C transaction — chip is alive.
+              id(last_ultrasonic_read_ms) = millis();
               uint32_t dist_um = ((uint32_t)buf[0] << 16)
                                | ((uint32_t)buf[1] <<  8)
                                | (uint32_t)buf[2];
@@ -1001,6 +1440,30 @@ interval:
                 format: "Laser silent >60s, BLE idle — auto-rebooting"
             - lambda: 'App.safe_reboot();'
 
+  # AFTER_DRIP plateau emitter. The Acaia stops sending weight notifies
+  # once the surface stabilises (its battery-saver behaviour), so the
+  # natural sample stream goes quiet within a second or two of the last
+  # drop. The dashboard wants to render the post-shot stable state for
+  # several seconds, so we re-publish the most recent weight (real data
+  # from the Acaia, just republished with advancing timestamps) at 1 Hz
+  # during AFTER_DRIP. Each emitted sample carries flow_g_s = 0 since
+  # nothing is flowing; weight is whatever the cup actually holds.
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(shot_state) == 3;'
+          then:
+            - lambda: |-
+                uint32_t now = millis();
+                char buf[128];
+                snprintf(buf, sizeof(buf),
+                  "{\"shot_id\":\"%u\",\"t_ms\":%u,\"weight_g\":%.2f,\"flow_g_s\":0.00}",
+                  (unsigned) id(shot_start_ms),
+                  (unsigned)(now - id(shot_start_ms)),
+                  id(current_weight_g));
+                id(mqtt_client).publish("coffee/shot/sample", buf);
+
   # 5 Hz house-keeping: shot-finalise timer, DONE-display timer, backlight
   # idle-off, BLE arming. (Wake-on-motion is event-driven via the
   # qmi8658_motion binary_sensor.)
@@ -1035,99 +1498,345 @@ interval:
                      ble_should_be_on ? "enabled" : "disabled");
           }
 
-          // Scale-driven shot finalise: 5 s of no significant weight rise
-          // (pump_off_ms is repurposed as "last weight rise time").
-          if (id(shot_state) == 2 && (millis() - id(pump_off_ms)) > 5000) {
+          // AFTER_DRIP → DONE / IDLE finalisation. Pump_off has fired
+          // (state transitioned 2→3 in the LIS3DH lambda). We give
+          // 5 s for the last drops to fall — peak_weight_g keeps
+          // updating during this window — then qualify the shot.
+          //
+          // Real shot   → state 4 (DONE display + shot/end MQTT)
+          // Flush/short → state 0 (no DONE display + aborted shot/end)
+          //
+          // The dashboard uses the aborted flag + reason to decide
+          // whether to render the cycle as a real shot or a maintenance
+          // event. Display and dashboard share a single source of truth.
+          if (id(shot_state) == 3
+              && (millis() - id(last_pump_off_ms)) > 5000) {
             uint32_t now = millis();
-            uint32_t duration = id(pump_off_ms) - id(shot_start_ms);
-            // Use the peak observed across the shot, NOT the current
-            // snapshot — current_weight_g can be 0 if the user lifted
-            // the cup before the 5-s settle timer expired. Fall back
-            // to current_weight_g only if peak somehow stayed at 0
-            // (defensive; shouldn't happen on a real shot).
+            uint32_t shot_start = id(shot_start_ms);
+
+            // Snapshot the LIVE pump_off before the retrospective scan
+            // potentially overrides it. The raw publisher uses this for
+            // window_hi calculation so it captures the full post-burst
+            // tail, NOT just up to the (potentially much earlier) retro
+            // value. Without this, a flush whose retro fires at +400 ms
+            // would have its post-shot data truncated at +5400 ms even
+            // if live activity ran until +6500 ms.
+            id(live_pump_off_ms_for_window) = id(last_pump_off_ms);
+
+            // Retrospective pump-off detection — ENVELOPE-DECLINE scan.
+            //
+            // Pump_off in physical reality: the moment the lever closes
+            // and the solenoid releases. Mechanical wind-down (motor
+            // inertia + residual fluid + brake) then decays the
+            // accelerometer envelope from steady-state → ambient over
+            // 200-500 ms. Live detection is necessarily late because it
+            // waits for that decay to complete (signal back at floor).
+            //
+            // The retro scan finds the actual pump_off moment: the
+            // first sample where the envelope DEPARTS steady-state
+            // (drops to ≤ 70 % of running mean). For typical wind-down
+            // shapes that crossing happens ~50-100 ms after physical
+            // pump-off — within ONE Acaia weight-sample interval (~100 ms),
+            // so the canonical pump_off naturally aligns with the last
+            // weight sample carrying flow vs the first sample post-flow.
+            //
+            // Algorithm (single pass, O(n)):
+            //   PRE_ACTIVE: scan for envelope > engage_thresh. Once 50
+            //               consecutive samples (500 ms) seen, enter ACTIVE.
+            //   ACTIVE:     accumulate envelope mean (steady_state_mag).
+            //               When envelope < 0.70 × steady_state_mag, mark
+            //               this timestamp as candidate pump_off, enter DECAY.
+            //   DECAY:      envelope must stay below engage_thresh for 30
+            //               samples (300 ms) for decay to be confirmed.
+            //               If envelope recovers > engage_thresh during
+            //               those 300 ms, false alarm: revert to ACTIVE,
+            //               clear candidate. After confirmation, return
+            //               to PRE_ACTIVE so a SECOND active period (e.g.
+            //               second flush in same shot window) can override
+            //               the recorded pump_off.
+            //
+            // Envelope = 100 ms RMS over raw mag samples (matches the
+            // live-detection envelope so live and retro share the same
+            // signal definition).
+            if (id(accel_ring_ts) != nullptr) {
+              float engage_thresh = id(pump_threshold).state;
+              uint16_t cnt = id(accel_ring_count);
+              uint16_t widx = id(accel_ring_widx);
+              uint16_t start = (cnt < 5000) ? 0 : widx;
+              uint32_t shot_end = id(live_pump_off_ms_for_window) + 5000;
+
+              // Envelope state (10-sample sliding RMS = ~100 ms window)
+              float    rms_buf[10] = {0.0f};
+              uint8_t  rms_idx = 0;
+              uint8_t  rms_filled = 0;
+              float    rms_sum_sq = 0.0f;
+
+              // State machine
+              enum { PRE_ACTIVE = 0, ACTIVE = 1, DECAY = 2 } state = PRE_ACTIVE;
+              uint16_t active_run = 0;
+              uint16_t decay_run = 0;
+              float    ss_sum = 0.0f;
+              uint32_t ss_count = 0;
+              int64_t  pump_off_retro_ts = -1;
+              float    decay_thresh = 0.0f;     // 0.7 × ss_mag, set on ACTIVE→DECAY
+
+              const uint16_t ACTIVE_MIN_SAMPLES = 50;   // 500 ms sustained above
+              const uint16_t DECAY_CONFIRM      = 30;   // 300 ms confirmed decay
+              const float    DECAY_FRACTION     = 0.70f;
+
+              for (uint16_t k = 0; k < cnt; k++) {
+                uint16_t i = (start + k) % 5000;
+                uint32_t ts = id(accel_ring_ts)[i];
+                if (ts < shot_start || ts > shot_end) continue;
+
+                float mag = id(accel_ring_mag)[i];
+
+                // Update envelope
+                float mag_sq = mag * mag;
+                rms_sum_sq -= rms_buf[rms_idx];
+                rms_buf[rms_idx] = mag_sq;
+                rms_sum_sq += mag_sq;
+                rms_idx = (rms_idx + 1) % 10;
+                if (rms_filled < 10) rms_filled++;
+                if (rms_filled < 10) continue;     // need full 100 ms window
+                float envelope = sqrtf(rms_sum_sq / 10.0f);
+
+                if (state == PRE_ACTIVE) {
+                  if (envelope > engage_thresh) {
+                    active_run++;
+                    if (active_run >= ACTIVE_MIN_SAMPLES) {
+                      state = ACTIVE;
+                      ss_sum = 0.0f;
+                      ss_count = 0;
+                    }
+                  } else {
+                    active_run = 0;
+                  }
+                } else if (state == ACTIVE) {
+                  if (envelope >= engage_thresh) {
+                    ss_sum += envelope;
+                    ss_count++;
+                  } else if (ss_count > 0) {
+                    float ss_mag = ss_sum / (float) ss_count;
+                    if (envelope < DECAY_FRACTION * ss_mag) {
+                      // Candidate pump_off — start of decay
+                      pump_off_retro_ts = (int64_t) ts;
+                      decay_thresh = DECAY_FRACTION * ss_mag;
+                      decay_run = 1;
+                      state = DECAY;
+                    }
+                    // else: dip but not significant, stay ACTIVE
+                  }
+                } else /* DECAY */ {
+                  if (envelope > engage_thresh) {
+                    // False alarm — recovered to active; clear candidate
+                    state = ACTIVE;
+                    pump_off_retro_ts = -1;
+                    decay_run = 0;
+                  } else {
+                    decay_run++;
+                    if (decay_run >= DECAY_CONFIRM) {
+                      // Confirmed pump_off. Continue scanning in case of a
+                      // second active period in the window — pump_off_retro_ts
+                      // gets overwritten by the LATER active+decay if any.
+                      state = PRE_ACTIVE;
+                      active_run = 0;
+                      ss_sum = 0.0f;
+                      ss_count = 0;
+                      decay_run = 0;
+                    }
+                  }
+                }
+              }
+
+              if (pump_off_retro_ts >= 0) {
+                uint32_t retro = (uint32_t) pump_off_retro_ts;
+                int32_t shift_ms = (int32_t) id(last_pump_off_ms) - (int32_t) retro;
+                ESP_LOGI("shot",
+                         "pump_off retro (envelope): live=%us retro=%us shift=%dms",
+                         (unsigned)((id(last_pump_off_ms) - shot_start) / 1000),
+                         (unsigned)((retro - shot_start) / 1000),
+                         (int) shift_ms);
+                id(last_pump_off_ms) = retro;
+                // events log type: 4 = pump_off_retro. Logged AFTER the
+                // override so dashboards can compare type 3 (live) vs
+                // type 4 (retro) timestamps side-by-side.
+                if (id(events_ts) != nullptr && id(events_count) < 64) {
+                  uint8_t ec = id(events_count);
+                  id(events_ts)[ec]   = retro;
+                  id(events_type)[ec] = 4;
+                  id(events_v)[ec]    = 0.0f;
+                  id(events_count)    = ec + 1;
+                }
+              }
+            }
+
+            uint32_t duration = id(last_pump_off_ms) - shot_start;
             float final_g = id(peak_weight_g);
             if (final_g <= 0.0f) final_g = id(current_weight_g);
-            float peak    = id(peak_flow_g_s);
-            float tankp   = id(tank_pct_at_shot_start);
+            float peak  = id(peak_flow_g_s);
+            float tankp = id(tank_pct_at_shot_start);
+            uint32_t dwell_ms = (id(first_drop_ms) > shot_start)
+                ? id(first_drop_ms) - shot_start : 0;
 
-            if (duration < 8000 || final_g < 5.0f) {
-              // Discard: too brief (cup placement) or too light (a bump
-              // sequence that slipped past the start filter).
-              const char *why = (duration < 8000) ? "duration" : "low_weight";
-              ESP_LOGI("shot", "discarded reason=%s duration=%.1fs final=%.1fg",
-                       why, duration / 1000.0f, final_g);
-              char buf[160];
+            // Qualify: real shot needs both meaningful weight and
+            // meaningful duration. Anything else is a flush/short cycle.
+            bool real_shot = (final_g >= 5.0f) && (duration >= 8000);
+
+            if (!real_shot) {
+              const char *reason =
+                  (final_g < 5.0f) ? "no_flow" : "duration";
+              ESP_LOGI("shot",
+                       "FLUSH/abort reason=%s duration=%.1fs final=%.1fg",
+                       reason, duration / 1000.0f, final_g);
+              char buf[200];
               snprintf(buf, sizeof(buf),
-                "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"%s\"}",
-                (unsigned) id(shot_start_ms), why);
+                "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"%s\","
+                "\"duration_s\":%.1f,\"final_weight_g\":%.1f}",
+                (unsigned) shot_start, reason,
+                duration / 1000.0f, final_g);
               id(mqtt_client).publish("coffee/shot/end", buf);
+              // Raw-stream publish even on aborts — flushes/blind-baskets
+              // are useful calibration data ("what does an empty pull
+              // look like?"). Dashboard logger writes them too but
+              // marked aborted so the history view ignores them.
+              {
+                coffee_telemetry::RawShotData rd{};
+                rd.accel_ts     = id(accel_ring_ts);
+                rd.accel_mag    = id(accel_ring_mag);
+                rd.accel_count  = id(accel_ring_count);
+                rd.accel_widx   = id(accel_ring_widx);
+                rd.weight_ts    = id(weight_ring_ts);
+                rd.weight_g     = id(weight_ring_g);
+                rd.weight_flow  = id(weight_ring_flow);
+                rd.weight_count = id(weight_ring_count);
+                rd.weight_widx  = id(weight_ring_widx);
+                rd.events_ts    = id(events_ts);
+                rd.events_type  = id(events_type);
+                rd.events_v     = id(events_v);
+                rd.events_count = id(events_count);
+                rd.shot_start_ms     = shot_start;
+                rd.last_pump_off_ms  = id(last_pump_off_ms);
+                rd.live_pump_off_ms  = id(live_pump_off_ms_for_window);
+                rd.first_drop_ms     = id(first_drop_ms);
+                rd.last_drop_ms      = id(last_drop_ms);
+                rd.final_weight_g    = final_g;
+                rd.peak_flow_g_s     = peak;
+                rd.tank_pct_at_start = tankp;
+                rd.duration_ms       = duration;
+                rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
+                rd.lis3dh_max_fss          = id(lis3dh_max_fss);
+                rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
+                rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
+                rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
+                rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
+                rd.aborted           = true;
+                rd.abort_reason      = reason;
+                coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+              }
               id(shot_state) = 0;
             } else {
               ESP_LOGI("shot",
-                       "DONE | duration=%.1fs final=%.1fg peak=%.2fg/s tank=%.0f%%",
-                       duration / 1000.0f, final_g, peak, tankp);
-              // Hold the DONE summary for 60 s; tap to dismiss earlier.
+                       "DONE | duration=%.1fs final=%.1fg peak=%.2fg/s "
+                       "tank=%.0f%% dwell=%ums",
+                       duration / 1000.0f, final_g, peak, tankp, dwell_ms);
               id(shot_end_display_until_ms) = now + 60000;
               id(final_shot_weight_g) = final_g;
               id(last_shot_weight_g_persist)   = final_g;
               id(last_shot_duration_s_persist) = duration / 1000.0f;
-              id(last_motion_ms) = now;   // restart idle countdown from end of shot
+              id(last_motion_ms) = now;
               id(shot_state) = 4;
 
-              // MQTT: shot summary for the dashboard.
-              //
-              // Optional Acaia button-event fields, included only when
-              // the corresponding scale event fired during this shot's
-              // window. The dashboard uses these for after_drip_s
-              // computation (acaia_stop_at_ms − pump_off equivalent in
-              // its own time base) and as a cross-reference anchor for
-              // first-flow detection.
-              uint32_t shot_start = id(shot_start_ms);
-              uint32_t now_ms = millis();
-              char extras[240] = "";
+              // MQTT: full shot summary. Optional Acaia button-event
+              // fields included only when the corresponding event
+              // fired within this shot's window. pump_off_at_ms is
+              // always present on a real shot (it's what triggered
+              // the AFTER_DRIP transition).
+              char extras[280] = "";
               size_t pos = 0;
-              // LIS3DH-detected pump_off — falling edge of the pump-
-              // detection state machine. Last falling edge between
-              // shot_start and now wins. Absent if the accelerometer
-              // never observed a sustained drop within the shot window
-              // (rare — would mean the firmware finalised on weight
-              // settle before the chip's hysteresis released).
               uint32_t poff = id(last_pump_off_ms);
-              if (poff != 0 && poff >= shot_start && poff <= now_ms) {
+              if (poff > shot_start) {
                 uint32_t rel = poff - shot_start;
                 pos += snprintf(extras + pos, sizeof(extras) - pos,
                   ",\"pump_off_at_ms\":%u", rel);
               }
-              // Acaia button events (manual presses primarily — the
-              // scale's auto-stop turned out not to broadcast over BLE).
-              // Included only when the corresponding event fired during
-              // this shot's window; absence is the signal.
+              // Last drop = last meaningful weight increase observed.
+              // The Acaia stops sending notifies once weight stabilises,
+              // so the last reported delta marks the end of real flow.
+              // Dashboard computes after_drip_s = (last_drop_at_ms −
+              // pump_off_at_ms) / 1000.
+              uint32_t ldrop = id(last_drop_ms);
+              if (ldrop > shot_start) {
+                uint32_t rel = ldrop - shot_start;
+                pos += snprintf(extras + pos, sizeof(extras) - pos,
+                  ",\"last_drop_at_ms\":%u", rel);
+              }
               uint32_t a_start = id(last_acaia_start_ms);
               if (a_start != 0
                   && (int32_t)(a_start - shot_start) > -60000
-                  && a_start <= now_ms) {
+                  && a_start <= now) {
                 int32_t rel = (int32_t)(a_start - shot_start);
                 pos += snprintf(extras + pos, sizeof(extras) - pos,
                   ",\"acaia_start_at_ms\":%d,\"acaia_start_weight_g\":%.2f",
                   rel, id(last_acaia_start_weight_g));
               }
               uint32_t a_stop = id(last_acaia_stop_ms);
-              if (a_stop != 0 && a_stop >= shot_start && a_stop <= now_ms) {
+              if (a_stop != 0 && a_stop >= shot_start && a_stop <= now) {
                 uint32_t rel = a_stop - shot_start;
                 pos += snprintf(extras + pos, sizeof(extras) - pos,
                   ",\"acaia_stop_at_ms\":%u,\"acaia_stop_weight_g\":%.2f",
                   rel, id(last_acaia_stop_weight_g));
               }
 
-              char mqtt_buf[480];
+              char mqtt_buf[520];
               snprintf(mqtt_buf, sizeof(mqtt_buf),
                 "{\"shot_id\":\"%u\",\"duration_s\":%.1f,\"final_weight_g\":%.1f,"
-                "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f%s}",
+                "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f,"
+                "\"dwell_ms\":%u%s}",
                 (unsigned) shot_start,
                 duration / 1000.0f, final_g, peak,
                 std::isnan(tankp) ? -1.0f : tankp,
-                extras);
+                dwell_ms, extras);
               id(mqtt_client).publish("coffee/shot/end", mqtt_buf);
+
+              // Full raw-stream publish for offline analysis. Lives
+              // alongside the summary so the dashboard logger can stitch
+              // them together in the saved shot file. See
+              // coffee_raw_capture.h for schema + chunk format.
+              {
+                coffee_telemetry::RawShotData rd{};
+                rd.accel_ts     = id(accel_ring_ts);
+                rd.accel_mag    = id(accel_ring_mag);
+                rd.accel_count  = id(accel_ring_count);
+                rd.accel_widx   = id(accel_ring_widx);
+                rd.weight_ts    = id(weight_ring_ts);
+                rd.weight_g     = id(weight_ring_g);
+                rd.weight_flow  = id(weight_ring_flow);
+                rd.weight_count = id(weight_ring_count);
+                rd.weight_widx  = id(weight_ring_widx);
+                rd.events_ts    = id(events_ts);
+                rd.events_type  = id(events_type);
+                rd.events_v     = id(events_v);
+                rd.events_count = id(events_count);
+                rd.shot_start_ms     = shot_start;
+                rd.last_pump_off_ms  = id(last_pump_off_ms);
+                rd.live_pump_off_ms  = id(live_pump_off_ms_for_window);
+                rd.first_drop_ms     = id(first_drop_ms);
+                rd.last_drop_ms      = id(last_drop_ms);
+                rd.final_weight_g    = final_g;
+                rd.peak_flow_g_s     = peak;
+                rd.tank_pct_at_start = tankp;
+                rd.duration_ms       = duration;
+                rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
+                rd.lis3dh_max_fss          = id(lis3dh_max_fss);
+                rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
+                rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
+                rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
+                rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
+                rd.aborted           = false;
+                rd.abort_reason      = nullptr;
+                coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+              }
             }
           }
 
@@ -1243,7 +1952,7 @@ font:
   - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%/ADEFILRUYaefghilnoprstu"
+    glyphs: "0123456789 .~%/ACDEFGILNORSUYaefghilnoprstu"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"
@@ -1675,11 +2384,12 @@ sensor:
         return pct;
       };
 
-      // 30-sample ring buffer (~6 s at 5 Hz). With the floating target,
-      // 3 s was responsive but the dial flickered a few % as the float
-      // bobbed; doubling the window smooths real surface motion without
-      // making refill detection laggy.
-      static const uint8_t WIN = 30;
+      // 10-sample ring buffer (~3 s at the lambda's 5 Hz tick — the
+      // RCWL state machine produces ~3.3 Hz, so the buffer carries
+      // ~10 unique readings + a few stale duplicates). Plenty of
+      // smoothing for the ultrasonic, which produces ~30/30 identical
+      // readings on a still water surface.
+      static const uint8_t WIN = 10;
       static float buf[WIN];
       static bool buf_initialised = false;
       if (!buf_initialised) {
@@ -1688,58 +2398,49 @@ sensor:
       }
       static uint8_t idx = 0;
 
-      // RCWL-9610 ultrasonic reads water surface directly (no float).
-      // The state machine already converts to mm and NaNs out chip
-      // dead-zone returns (<30 mm) and absurd values (>5000 mm), so
-      // we just stuff the latest value into the smoothing buffer.
+      // The RCWL state machine has already converted to mm and NaN'd
+      // out chip dead-zone returns (<30 mm) and absurd values (>5000 mm).
       float dist_mm = id(latest_ultrasonic_mm);
       buf[idx] = dist_mm;
       idx = (idx + 1) % WIN;
 
-      // Three-way classify the buffer:
-      //   close_count: <30 mm — float pressed near the sensor (brim)
-      //   valid_count: 30–4000 mm — float in the calibrated range
-      //   (NaN entries don't count)
-      // MAX is over the calibrated-range bucket only; mounting wobble +
-      // lid-edge bounces produce only-shorter readings so longest wins.
-      uint8_t close_count = 0;
+      // MEDIAN of the valid samples. Ultrasonic outliers can go either
+      // way (occasional wall reflections read longer than truth; the
+      // chip rarely returns shorter), so median is robust against both.
+      // (Compare to laser+float, which used MAX because wobble produced
+      // only-shorter readings.)
+      float valids[WIN];
       uint8_t valid_count = 0;
-      float max_dist = -1.0f;
       for (uint8_t i = 0; i < WIN; i++) {
-        if (!std::isnan(buf[i])) {
-          if (buf[i] < 30.0f) {
-            close_count++;
-          } else {
-            valid_count++;
-            if (buf[i] > max_dist) max_dist = buf[i];
-          }
+        if (!std::isnan(buf[i])) valids[valid_count++] = buf[i];
+      }
+      float median_dist = NAN;
+      if (valid_count > 0) {
+        // Insertion sort — fine for n ≤ 10.
+        for (uint8_t i = 1; i < valid_count; i++) {
+          float v = valids[i]; int8_t j = i - 1;
+          while (j >= 0 && valids[j] > v) { valids[j+1] = valids[j]; j--; }
+          valids[j+1] = v;
         }
+        median_dist = valids[valid_count / 2];
+        id(last_valid_distance_mm) = median_dist;
       }
 
-      // Cache the buffer's max for the diagnostic page (the 'live'
-      // tank_distance.state can be NaN at any moment).
-      if (valid_count > 0) id(last_valid_distance_mm) = max_dist;
-
-      // Decide percentage from the three-way classification. Priority:
-      //   1) close_count majority      → FULL  (float at brim, sub-30 mm)
-      //   2) valid_count above trust   → linear calibration on max
-      //   3) some signal but not great → hold last good
-      //   4) >10 s with no signal      → FULL  (assume brim)
+      // Trust the reading when most of the buffer is valid. Hold last
+      // when we have some signal but not much; peg FULL after a sustained
+      // no-signal window (water at brim, sensor in chip's dead zone).
       const uint8_t TRUST_THRESHOLD = (WIN * 7) / 10;   // 70 %
       static float last_trusted_pct = NAN;
       static uint32_t last_any_signal_ms = 0;
-      if (close_count >= (WIN * 2 / 3)) {
-        last_trusted_pct = 100.0f;                     // brim
+      if (valid_count >= TRUST_THRESHOLD) {
+        last_trusted_pct = calibrated_pct(median_dist);
         last_any_signal_ms = millis();
-      } else if (valid_count >= TRUST_THRESHOLD) {
-        last_trusted_pct = calibrated_pct(max_dist);
-        last_any_signal_ms = millis();
-      } else if (valid_count + close_count > 0) {
+      } else if (valid_count > 0) {
         last_any_signal_ms = millis();                 // hold pct
       }
       float pct;
       if (millis() - last_any_signal_ms > 10000) {
-        pct = 100.0f;                                  // sustained no signal
+        pct = 100.0f;                                  // sustained no signal → brim
       } else if (!std::isnan(last_trusted_pct)) {
         pct = last_trusted_pct;
       } else {
@@ -1759,15 +2460,21 @@ sensor:
       name: "Scale Weight"
       filters:
         - lambda: |-
+            // Scale weight handler. The shot state machine is now
+            // PUMP-DRIVEN (LIS3DH on/off transitions in the pump
+            // detection lambda); this filter is here to:
+            //   - mirror weight into globals (current_weight_g, peak)
+            //   - track first_drop_ms for dwell_ms reporting
+            //   - publish per-sample MQTT during EXTRACT and AFTER_DRIP
+            //   - bump BLE liveness timestamps
+            // Cup repositioning mid-shot is no longer flagged — the
+            // pump signal is canonical, peak_weight_g is monotonic, and
+            // brief weight dips during repositioning don't affect the
+            // recorded final weight.
             float g = x * 1000.0f;
             id(current_weight_g) = g;
-            // Track peak weight across the active shot. Used for final_g
-            // at finalise instead of the current snapshot — defends
-            // against cup-removal-mid-settle, scale bumps, or any
-            // weight excursion at the wrong instant. Peak is monotonic
-            // across the shot's lifetime; reset to 0 at IDLE→EXTRACT.
-            uint8_t st_peak = id(shot_state);
-            if ((st_peak == 2 || st_peak == 4) && g > id(peak_weight_g)) {
+            uint8_t st = id(shot_state);
+            if ((st == 2 || st == 3 || st == 4) && g > id(peak_weight_g)) {
               id(peak_weight_g) = g;
             }
             id(last_acaia_activity_ms) = millis();
@@ -1780,119 +2487,56 @@ sensor:
               ESP_LOGI("scale", "weight=%.1fg", g);
             }
 
-            // Scale-driven shot state machine:
-            //   IDLE → EXTRACTING on 3 consecutive rises in espresso range
-            //   EXTRACTING → DONE after 5 s without a significant rise
-            //   Mid-shot tare-or-cup-removal (Δ < -5 g) aborts cleanly
-            //   On finalise: discard if duration < 8 s OR final < 5 g
             uint32_t now = millis();
+
+            // Δ-from-previous tracker for first/last drop detection.
             static float prev_weight = NAN;
             float delta = std::isnan(prev_weight) ? 0.0f : (g - prev_weight);
             prev_weight = g;
 
-            uint8_t st = id(shot_state);
-
-            // Sustain check — real flow shows rises across consecutive
-            // samples; bumps return to baseline next sample.
-            static uint8_t consec_rises = 0;
-            if (delta > 0.1f && delta < 5.0f) consec_rises++;
-            else                              consec_rises = 0;
-
-            // Earliest-rise tracking — used to backdate shot_start_ms when
-            // a shot is later confirmed, so reported duration matches the
-            // dashboard's view (which sees the slow-drip phase via its
-            // rolling buffer). Reset whenever weight returns to baseline.
-            static uint32_t earliest_rise_ms = 0;
-            if (st == 0) {
-              if (g < 0.1f) earliest_rise_ms = 0;
-              else if (g > 0.2f && earliest_rise_ms == 0) earliest_rise_ms = now;
+            // First-drop tracking during EXTRACT — used at finalise to
+            // compute dwell_ms = first_drop_ms - shot_start_ms.
+            if (st == 2 && id(first_drop_ms) == 0 && g > 0.5f) {
+              id(first_drop_ms) = now;
+              // events log type: 9 = first_drop, value = weight_g.
+              if (id(events_ts) != nullptr && id(events_count) < 64) {
+                uint8_t ec = id(events_count);
+                id(events_ts)[ec]   = now;
+                id(events_type)[ec] = 9;
+                id(events_v)[ec]    = g;
+                id(events_count)    = ec + 1;
+              }
             }
 
-            // Mid-shot drop > 5 g = cup disturbed; abort cleanly.
-            if (st == 2 && delta < -5.0f) {
-              ESP_LOGI("shot", "ABORT (tare/removal, delta=%.1fg)", delta);
-              char buf[160];
-              snprintf(buf, sizeof(buf),
-                "{\"shot_id\":\"%u\",\"aborted\":true,\"reason\":\"tare\"}",
-                (unsigned) id(shot_start_ms));
-              id(mqtt_client).publish("coffee/shot/end", buf);
-              id(shot_state) = 0;
-              consec_rises = 0;
-              return x;
+            // Last-drop tracking during EXTRACT and AFTER_DRIP — marks
+            // the moment the last meaningful weight increase arrived
+            // before the Acaia went quiet on a stable surface. Used at
+            // finalise to compute after-drip duration. 0.1 g threshold
+            // = the Acaia's own resolution limit (anything smaller is
+            // quantisation noise).
+            if ((st == 2 || st == 3) && delta > 0.1f) {
+              id(last_drop_ms) = now;
+              // last_drop event isn't logged per-sample (would spam) —
+              // we'll emit a single 'last_drop' event at finalise from
+              // id(last_drop_ms). See finalise block.
             }
 
-            // IDLE -> EXTRACTING: rising weight in espresso range, sustained
-            // for at least 3 consecutive samples (~300ms). The sustain check
-            // filters out single-sample bumps and tare pulses.
-            //
-            // Shot is gated on SCALE WEIGHT, not pump. A pump-only event
-            // (grouphead flush, descale flush) leaves the scale at 0 and
-            // never fires this branch — no false shot recorded.
-            if (st == 0 && g > 1.0f && delta > 0.1f && delta < 5.0f && consec_rises >= 3) {
-              id(shot_state) = 2;
-              // Backdate the shot's start timestamp. Priority order:
-              //   1. pump_on_ms (preinfusion lever-up before water touched coffee)
-              //   2. earliest_rise_ms (first weight rise, if pump wasn't seen)
-              //   3. now (no earlier signal — should be rare)
-              // Only trust pump_on_ms if it fired in the last 60 s and is
-              // earlier than the earliest weight rise (otherwise it's
-              // stale and we'd backdate the shot incorrectly).
-              uint32_t candidate_start = (earliest_rise_ms != 0)
-                  ? earliest_rise_ms : now;
-              uint32_t pon = id(pump_on_ms);
-              bool pump_fresh = (pon != 0)
-                             && (now - pon) < 60000
-                             && pon < candidate_start;
-              if (pump_fresh) candidate_start = pon;
-              id(shot_start_ms) = candidate_start;
-              uint32_t dwell_ms = (earliest_rise_ms != 0 && pump_fresh)
-                  ? (earliest_rise_ms - pon) : 0;
-
-              earliest_rise_ms = 0;
-              id(pump_off_ms) = now;
-              id(peak_flow_g_s) = 0.0f;
-              id(peak_weight_g) = 0.0f;
-              // Reset the pump_off lock so this new shot can record its
-              // own canonical falling edge. last_pump_off_ms itself is
-              // not reset — the shot/end window check filters by
-              // shot_start_ms.
-              id(pump_off_locked) = false;
-              id(tank_pct_at_shot_start) = id(tank_pct).has_state()
-                ? id(tank_pct).state : NAN;
-              uint32_t backdate_ms = now - id(shot_start_ms);
-              ESP_LOGI("shot",
-                       "START weight=%.1fg tank=%.0f%% backdated=%ums dwell=%ums",
-                       g, id(tank_pct_at_shot_start), backdate_ms, dwell_ms);
-
-              // MQTT: shot/start payload.
-              //
-              // dwell_ms = pump_on → first detectable drop on scale. It is
-              // a COMPOSITE figure that bundles mechanical preinfusion +
-              // bloom + any plumbing dead-time. We can't split those phases
-              // without grouphead pressure data. When a Bookoo (or similar)
-              // pressure sensor lands the schema will GROW to include
-              // preinfusion_ms (pump_on → ~7 bar) and bloom_ms (7 bar →
-              // first drop), with dwell_ms remaining as their sum for
-              // continuity. Zero here = pump_on_ms was stale or the
-              // pump-detect didn't fire before the first drop.
-              char mqtt_buf[200];
-              snprintf(mqtt_buf, sizeof(mqtt_buf),
-                "{\"shot_id\":\"%u\",\"tank_pct_at_start\":%.0f,"
-                "\"dwell_ms\":%u,\"device\":\"coffee-tank\"}",
-                (unsigned) id(shot_start_ms),
-                std::isnan(id(tank_pct_at_shot_start)) ? -1.0f : id(tank_pct_at_shot_start),
-                dwell_ms);
-              id(mqtt_client).publish("coffee/shot/start", mqtt_buf);
-            }
-            // EXTRACTING: refresh the settling-timer reference on every
-            // significant rise.
-            else if (st == 2 && delta > 0.1f) {
-              id(pump_off_ms) = now;
+            // Continuous raw capture into PSRAM weight ring. UNCONDITIONAL —
+            // pre-shot context (cup placement, tare, manual zero) is just
+            // as useful for offline analysis as the during-shot stream.
+            if (id(weight_ring_ts) != nullptr) {
+              uint16_t widx = id(weight_ring_widx);
+              id(weight_ring_ts)[widx]   = now;
+              id(weight_ring_g)[widx]    = g;
+              id(weight_ring_flow)[widx] = id(latest_flow_g_s);
+              widx = (widx + 1) % 600;
+              id(weight_ring_widx) = widx;
+              if (id(weight_ring_count) < 600) id(weight_ring_count)++;
             }
 
             // MQTT: per-sample record for the live dashboard graph.
-            uint8_t st_now = id(shot_state);
-            if (st_now == 2 || st_now == 3) {
+            // Publishes during EXTRACT (state 2) and AFTER_DRIP (state 3).
+            if (st == 2 || st == 3) {
               float flow = id(latest_flow_g_s);
               char sample_buf[128];
               snprintf(sample_buf, sizeof(sample_buf),
