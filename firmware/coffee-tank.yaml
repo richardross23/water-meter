@@ -140,9 +140,16 @@ esphome:
       # After USB-flash with the updated partitions.csv, mounts the
       # full 4 MB "shots" partition (~80 real shots). See
       # coffee_raw_capture.h:persist_init for the fallback logic.
-      - lambda: |-
-          coffee_telemetry::persist_init();
-          coffee_telemetry::persist_setup_http(id(shot_archive_web));
+      # Raw archive disabled 2026-05-04: we have enough data from the two
+      # real shots captured this morning (27521.json, 233948.json — both
+      # show retro pump_off landing on the flow inflection). The persist
+      # + chunked-publish path was tripping the loopTask watchdog when
+      # the partition got near-full (cleanup walked ~178 files synchronously
+      # under the AsyncTCP/loop task). Re-enable later by uncommenting
+      # these two lines AND the publish_shot_raw calls below.
+      # - lambda: |-
+      #     coffee_telemetry::persist_init();
+      #     coffee_telemetry::persist_setup_http(id(shot_archive_web));
 
 # Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
@@ -1209,13 +1216,22 @@ interval:
           static float    rms_sum_sq = 0.0f;
 
           // Per-sample Schmitt-trigger streak counters (advanced every
-          // 10 ms, NOT every 100 ms lambda fire). Engage at 4 samples
-          // (40 ms) of envelope > engage_thresh. Disengage at 30 samples
-          // (300 ms) of envelope < dis_thresh — long enough to ignore
-          // the natural amplitude dips during pump steady-state, short
-          // enough to fire well before the 5 s AFTER_DRIP timeout.
+          // 10 ms, NOT every 100 ms lambda fire). Engage requires 300
+          // samples (3 s) of envelope > engage_thresh AND Acaia BLE
+          // connected — kills kitchen-noise false-positives that were
+          // triggering 1-2 phantom flushes per hour. Disengage at 30
+          // samples (300 ms) of envelope < dis_thresh — long enough to
+          // ignore the natural amplitude dips during pump steady-state,
+          // short enough to fire well before the 5 s AFTER_DRIP timeout.
+          //
+          // candidate_start_ts captures the timestamp of the FIRST
+          // sample in the current above-streak so that when the gate
+          // finally fires, pump_on_ms/shot_start_ms can be backdated
+          // to the real start of vibration — the dashboard timer then
+          // appears at 3 s and counts up, instead of starting at 0.
           static uint16_t above_streak = 0;
           static uint16_t below_streak = 0;
+          static uint32_t candidate_start_ts = 0;
 
           float engage_thresh = id(pump_threshold).state;        // 0.020
           float dis_thresh    = engage_thresh * 0.5f;            // 0.010
@@ -1257,6 +1273,9 @@ interval:
 
             // Per-sample Schmitt on ENVELOPE
             if (envelope > engage_thresh) {
+              // Capture the start of a fresh above-streak so we can
+              // backdate shot_start_ms when the gate eventually fires.
+              if (above_streak == 0) candidate_start_ts = ts;
               if (above_streak < 65000) above_streak++;
               below_streak = 0;
             } else if (envelope < dis_thresh) {
@@ -1270,21 +1289,36 @@ interval:
             if (was_on) {
               now_on = !(below_streak >= 30);    // disengage: 300 ms below floor
             } else {
-              now_on = (above_streak >= 4);      // engage: 40 ms above
+              // Engage gate: 3 s sustained envelope above threshold AND
+              // Acaia BLE connected (= blue logo on screen). Without
+              // BLE we don't capture period — see on_boot comment block
+              // for the rationale (no useful data without a scale, and
+              // BLE-paired is a strong filter for "this is a real shot
+              // attempt" vs "kitchen footstep / fridge bump / bench knock").
+              bool sustained = (above_streak >= 300);  // 3 s at 100 Hz
+              bool ble_ready = id(lunar_ble).connected();
+              now_on = sustained && ble_ready;
             }
 
             if (now_on != was_on) {
               id(pump_running) = now_on;
               id(pump_running_bs).publish_state(now_on);
               if (now_on) {
-                id(pump_on_ms) = ts;
-                ESP_LOGI("pump", "ON  env=%.4f mag=%.4f thresh=%.4f",
-                         envelope, mag, engage_thresh);
+                // Backdate to the start of the qualifying above-streak so
+                // the dashboard timer reflects when vibration actually
+                // began (~3 s ago), not when the gate confirmed.
+                uint32_t backdate_ts = candidate_start_ts;
+                id(pump_on_ms) = backdate_ts;
+                ESP_LOGI("pump", "ON  env=%.4f mag=%.4f thresh=%.4f "
+                         "(backdated %u ms, ble=%d)",
+                         envelope, mag, engage_thresh,
+                         (unsigned)(ts - backdate_ts),
+                         (int) id(lunar_ble).connected());
                 // Pump-on drives shot start. If we're IDLE, transition to
                 // EXTRACTING and emit shot/start.
                 if (id(shot_state) == 0) {
                   id(shot_state) = 2;
-                  id(shot_start_ms) = ts;
+                  id(shot_start_ms) = backdate_ts;
                   id(peak_weight_g) = 0.0f;
                   id(peak_flow_g_s) = 0.0f;
                   id(first_drop_ms) = 0;
@@ -1296,7 +1330,7 @@ interval:
                            id(tank_pct_at_shot_start));
                   if (id(events_ts) != nullptr && id(events_count) < 64) {
                     uint8_t ec = id(events_count);
-                    id(events_ts)[ec]   = ts;
+                    id(events_ts)[ec]   = backdate_ts;
                     id(events_type)[ec] = 1;
                     id(events_v)[ec]    = std::isnan(id(tank_pct_at_shot_start))
                                           ? -1.0f : id(tank_pct_at_shot_start);
@@ -1314,7 +1348,7 @@ interval:
                 // events log type: 2 = pump_on (envelope value at trigger)
                 if (id(events_ts) != nullptr && id(events_count) < 64) {
                   uint8_t ec = id(events_count);
-                  id(events_ts)[ec]   = ts;
+                  id(events_ts)[ec]   = backdate_ts;
                   id(events_type)[ec] = 2;
                   id(events_v)[ec]    = envelope;
                   id(events_count)    = ec + 1;
@@ -1732,7 +1766,9 @@ interval:
                 rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
                 rd.aborted           = true;
                 rd.abort_reason      = reason;
-                coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+                // Raw publish disabled 2026-05-04 — see on_boot for the why.
+                // coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+                (void) rd;
               }
               id(shot_state) = 0;
             } else {
@@ -1835,7 +1871,9 @@ interval:
                 rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
                 rd.aborted           = false;
                 rd.abort_reason      = nullptr;
-                coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+                // Raw publish disabled 2026-05-04 — see on_boot for the why.
+                // coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+                (void) rd;
               }
             }
           }
@@ -1952,7 +1990,7 @@ font:
   - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%/ACDEFGILNORSUYaefghilnoprstu"
+    glyphs: "0123456789 .~%/-ACDEFGILNORSUYaefghilnoprstu"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"
