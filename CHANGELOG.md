@@ -2,6 +2,22 @@
 
 Reverse-chronological. Dates are local (Australia/Sydney).
 
+## 2026-05-04
+
+- **Pre-open-source cleanup.** Removed the dormant raw-shot capture path
+  (`coffee_raw_capture.h` + struct-fill blocks at shot finalise + commented
+  `publish_shot_raw` calls — feature was disabled 2026-05-04 and ring buffers
+  alone now feed the retro pump-off scan). Removed the dormant VL53L1X laser
+  pipeline (sensor platform, watchdog, `last_laser_publish_ms` global,
+  `tank_distance` template, `m5k10/vl53l1x_sensor` external component). The
+  RCWL-9610 ultrasonic has driven `tank_pct` since 2026-05-03. Net
+  ~870 lines removed across YAML + deleted header. README/docs updated to
+  match. Added MIT license + LICENSE files for vendored Acaia and QMI8658
+  components.
+- **Tank calibration anchors exposed as YAML substitutions** (`tank_d_empty`,
+  `tank_d_brim`) instead of magic numbers in the lambda. Recalibration is now
+  a one-line edit at the top of `firmware/coffee-tank.yaml`.
+
 ## 2026-04-28
 
 - **UI overhaul — three-page swipeable interface.**

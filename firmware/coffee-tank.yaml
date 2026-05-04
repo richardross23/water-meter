@@ -1,69 +1,39 @@
 substitutions:
   devicename: coffee-tank
   friendname: Coffee Tank
-  # External I²C bus (VL53L1X laser ToF). Avoid GPIO5/6/7/13 (CST816 touch + internal bus).
+  # External I²C bus (RCWL-9610 ultrasonic + LIS3DH accelerometer). Avoid GPIO5/6/7/13 (CST816 touch + internal bus).
   sda_pin: GPIO15
   scl_pin: GPIO16
   # Acaia Lunar 2021 MAC address. To find: power on the scale and watch
   # logs for `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`.
   acaia_mac: "60:8A:10:38:5A:77"
+  # Tank calibration anchors (mm). Distance from sensor to water surface
+  # at 0% and 100% fill. See docs/calibration.md to recalibrate.
+  tank_d_empty: "184.0f"
+  tank_d_brim:    "6.0f"
 
 esphome:
   name: $devicename
   friendly_name: $friendname
-  # Raw-shot capture publisher lives in this header — keeps the JSON
-  # builder and chunked MQTT emit out of the YAML so the lambdas stay
-  # readable. See the file for schema versioning + buffer sizing.
-  includes:
-    - coffee_raw_capture.h
   platformio_options:
     board_build.flash_mode: dio       # required by the SensorLib QMI8658 backend
-    # LittleFS depends on FS (vfs_api.h) — without explicit lib_deps
-    # PlatformIO doesn't propagate FS's include path into LittleFS's
-    # compile unit. Listing both here forces deep-resolve.
-    lib_deps:
-      - FS
-      - LittleFS
-    # Custom partition layout — gives ~200 KB more app space per OTA slot
-    # (reclaims unused flash at the chip's tail). Bypassing ESPHome's
-    # esp32: partitions: config because under Arduino, ESPHome rewrites
-    # the auto-generated partitions.csv on every compile and PlatformIO
-    # ends up using that. An absolute path here side-steps the bug.
-    # Adjust the path if you fork — relative paths are resolved by
-    # PlatformIO from .esphome/build/<device>/.
+    # Custom partition layout — larger OTA slots than ESPHome's default
+    # (reclaims flash at the chip's tail). Bypassing the esp32: partitions:
+    # config because under Arduino, ESPHome rewrites the auto-generated
+    # partitions.csv on every compile and PlatformIO ends up using that.
+    # An absolute path here side-steps the bug. Adjust the path if you fork.
     board_build.partitions: ${PROJECT_DIR}/../../../partitions.csv
   on_boot:
     priority: -100
     then:
       # Stamp boot time as motion so the screen stays on for the first idle window.
       - lambda: 'id(last_motion_ms) = millis();'
-      # Configure the LIS3DH external accelerometer (PiicoDev daisy-chain
-      # at 0x19) for pump-vibration detection. Direct-mounted under the
-      # espresso machine near the rotary pump, so kitchen noise is rejected
-      # by physical decoupling and what's left is real pump activity.
-      #
-      # Sample rate strategy: chip runs at 100 Hz ODR (Nyquist-comfortable
-      # for the 50 Hz mains-driven pump envelope) and writes into its
-      # built-in 32-deep FIFO in stream mode. The polling lambda drains
-      # the FIFO each tick, capturing every single sample the chip produced
-      # since the last poll. With ~12 Hz lambda cadence × ~8 samples/poll =
-      # ~100 samples/sec captured. Pre-FIFO version polled at 12 Hz and
-      # discarded 88 of every 100 samples the chip produced.
-      #
-      # Register choices:
-      #   CTRL_REG1 (0x20) = 0x57   ODR=100 Hz, all axes enabled, normal mode
-      #   CTRL_REG2 (0x21) = 0x28   HPM=00 (normal, reset on REFERENCE
-      #                              read), HPCF=10 (cutoff = ODR/9 ≈
-      #                              11 Hz at 100 Hz ODR), FDS=1 (HPF
-      #                              applied to output data).
-      #                              Hardware-level rejection of footstep /
-      #                              floor-thump frequencies (1-10 Hz).
-      #   CTRL_REG4 (0x23) = 0x88   BDU=1, FS=00 (±2 g full scale), HR=1
-      #                              (12-bit high-resolution mode, 1 mg/LSB)
-      #   CTRL_REG5 (0x24) = 0x40   FIFO_EN=1 (enable FIFO unit)
-      #   FIFO_CTRL_REG (0x2E) = 0x80  Stream mode (rolling 32-sample
-      #                              buffer; oldest overwritten when full)
-      # Ignore-failures so a missing accelerometer doesn't brick boot.
+      # Configure the LIS3DH external accelerometer (0x19 on bus_external)
+      # for pump-vibration detection. 100 Hz ODR streamed through the
+      # chip's 32-deep FIFO; ~11 Hz HPF cutoff rejects floor thump in
+      # silicon. The drain lambda below polls the FIFO at ~12 Hz and
+      # captures all ~100 samples/sec the chip produced. See LIS3DH
+      # datasheet Tables 25, 26, 27, 35 for the register bit layouts.
       - lambda: |-
           ESP_LOGI("lis3dh", "configuring at 0x19 on bus_external");
           auto bus = id(bus_external);
@@ -94,17 +64,10 @@ esphome:
           bus->read(0x19, &whoami, 1);
           ESP_LOGI("lis3dh", "WHO_AM_I=0x%02X (expect 0x33), FIFO stream mode armed",
                    whoami);
-      # Allocate the raw-shot capture ring buffers in PSRAM. Doing this
-      # in on_boot (rather than as static arrays) keeps DRAM free for
-      # LVGL/WiFi/BLE; PSRAM has 2 MB and we use ~50 KB. heap_caps_malloc
-      # with MALLOC_CAP_SPIRAM picks PSRAM directly. Failure is non-fatal:
-      # the lambdas null-check before writing, raw-capture just won't fire.
-      #
-      # Schema 2 (mag-only): dropped the per-axis x/y/z buffers because
-      # the sensor is fixed-mounted; per-axis decomposition adds no
-      # information. Trade-off: 14 B/sample → 8 B/sample, freed budget
-      # spent on a larger time window (5000 entries × 10 ms = 50 s at
-      # 100 Hz, vs 1500 × 50 ms = 75 s at the old 20 Hz target rate).
+      # Per-shot ring buffers in PSRAM (~50 KB) — accel + weight + events.
+      # Filled by the LIS3DH FIFO drain and the Acaia notify path; consumed
+      # by the retro pump-off envelope scan at shot finalise. Allocation
+      # failure is non-fatal: lambdas null-check before writing.
       - lambda: |-
           const size_t ACCEL_N = 5000;
           const size_t WEIGHT_N = 600;
@@ -128,28 +91,13 @@ esphome:
                  && id(weight_ring_ts) && id(weight_ring_g) && id(weight_ring_flow)
                  && id(events_ts) && id(events_type) && id(events_v)
                  && id(lis3dh_gap_ring_ts) && id(lis3dh_gap_ring_ms);
-          ESP_LOGI("rawcap",
+          ESP_LOGI("rings",
                    "PSRAM ring buffers: accel=%uB weight=%uB events=%uB gap=%uB %s",
                    (unsigned)(ACCEL_N * (sizeof(uint32_t)+sizeof(float))),
                    (unsigned)(WEIGHT_N * (sizeof(uint32_t)+2*sizeof(float))),
                    (unsigned)(EVENTS_N * (sizeof(uint32_t)+sizeof(uint8_t)+sizeof(float))),
                    (unsigned)(GAP_N * (sizeof(uint32_t)+sizeof(uint16_t))),
-                   ok ? "OK" : "ALLOC FAILED — raw capture disabled");
-      # Mount the LittleFS shot archive partition. After OTA only, this
-      # mounts the legacy 60 KB SPIFFS slot (enough for ~3-5 flushes).
-      # After USB-flash with the updated partitions.csv, mounts the
-      # full 4 MB "shots" partition (~80 real shots). See
-      # coffee_raw_capture.h:persist_init for the fallback logic.
-      # Raw archive disabled 2026-05-04: we have enough data from the two
-      # real shots captured this morning (27521.json, 233948.json — both
-      # show retro pump_off landing on the flow inflection). The persist
-      # + chunked-publish path was tripping the loopTask watchdog when
-      # the partition got near-full (cleanup walked ~178 files synchronously
-      # under the AsyncTCP/loop task). Re-enable later by uncommenting
-      # these two lines AND the publish_shot_raw calls below.
-      # - lambda: |-
-      #     coffee_telemetry::persist_init();
-      #     coffee_telemetry::persist_setup_http(id(shot_archive_web));
+                   ok ? "OK" : "ALLOC FAILED — retro pump-off scan disabled");
 
 # Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
@@ -342,16 +290,6 @@ globals:
     initial_value: '0'
     restore_value: false
 
-  # Captured live (pre-retrospective-override) pump_off_ms so the
-  # raw-shot publisher can compute its post-shot window from the upper
-  # bound of activity — not from the retro-overridden value (which is
-  # potentially seconds earlier and would truncate the post-burst tail
-  # we want for analysis). Set in the AFTER_DRIP→DONE finalise lambda
-  # right before the retro scan runs; consumed by publish_shot_raw.
-  - id: live_pump_off_ms_for_window
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
   # Acaia auto-start / auto-stop event captures, populated by the BLE
   # button-event triggers. Authoritative "first flow" / "last drop"
   # markers from the scale's own internal algorithm — better tuned than
@@ -417,10 +355,8 @@ globals:
     restore_value: false
 
   # RCWL-9610 ultrasonic ranger (I²C address 0x57, on bus_external
-  # alongside the laser and LIS3DH). Latest distance in mm — written
-  # by the read state machine every ~300 ms, published by a template
-  # sensor for observation. Not driving the dial yet; we run parallel
-  # with the laser+float for comparison before flipping the primary.
+  # alongside the LIS3DH). Latest distance in mm — written by the
+  # read state machine every ~300 ms, drives tank_pct.
   - id: latest_ultrasonic_mm
     type: float
     initial_value: 'NAN'
@@ -490,13 +426,6 @@ globals:
     type: bool
     initial_value: 'true'
     restore_value: false
-  # Laser freshness — bumped on every tank_distance publish (NaN or
-  # not). Tracks "sensor is alive" rather than "sensor sees water" so a
-  # brim-full dead-zone tank doesn't make the icon turn red.
-  - id: last_laser_publish_ms
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
   # Weight-notification freshness — bumped only on actual Acaia weight
   # data (not BLE adv), so the scale indicator distinguishes "we're
   # getting weight" from "scale's advertising but maybe paired elsewhere".
@@ -505,8 +434,8 @@ globals:
     initial_value: '0'
     restore_value: false
   # Last valid distance from the buffer (mm). Driven by the tank_pct
-  # MAX-of-buffer logic so the diagnostic page can show a real distance
-  # even when the live tank_distance.state is NaN (brim-full dead zone).
+  # median-of-buffer logic so the diagnostic page can show a real
+  # distance even when live readings are NaN (brim-full dead zone).
   - id: last_valid_distance_mm
     type: float
     initial_value: '0.0f'
@@ -552,7 +481,7 @@ logger:
   # default of USB_CDC goes nowhere on this hardware.
   hardware_uart: UART0
   baud_rate: 115200
-  level: INFO   # mutes the vl53l1x_sensor DEBUG firehose
+  level: INFO
 api:
   reboot_timeout: 0s   # don't self-reboot without an API client; we use MQTT
 ota:
@@ -589,13 +518,6 @@ mqtt:
           static char buf[8];
           snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
           return buf;
-
-# Explicit id so the on_boot lambda can grab the underlying
-# AsyncWebServer instance to register custom /shots routes (see
-# coffee_raw_capture.h:persist_setup_http). web_server: AUTO_LOADs
-# web_server_base; declaring it ourselves just pins a known id.
-web_server_base:
-  id: shot_archive_web
 
 web_server:
   port: 80
@@ -662,7 +584,7 @@ i2c:
     sda: GPIO6
     scl: GPIO7
     scan: false
-  # External: VL53L1X laser ToF (0x29) via the SH1.0 cable.
+  # External: RCWL-9610 ultrasonic (0x57) + LIS3DH accel (0x19) via the SH1.0 cable.
   - id: bus_external
     sda: $sda_pin
     scl: $scl_pin
@@ -960,9 +882,7 @@ interval:
                 bool wifi_ok  = WiFi.isConnected();
                 bool mqtt_ok  = id(mqtt_client).is_connected();
                 uint32_t now_ms2 = millis();
-                // Match the sensors icon: LIS3DH and ultrasonic must
-                // both be reading fresh. Laser is optional and not
-                // checked.
+                // Match the sensors icon: LIS3DH + ultrasonic both fresh.
                 bool accel_ok = id(last_lis3dh_read_ms) > 0
                              && (now_ms2 - id(last_lis3dh_read_ms)) < 5000;
                 bool us_ok    = id(last_ultrasonic_read_ms) > 0
@@ -1019,7 +939,7 @@ interval:
             }
             // Live shot / done: brighter for visibility while pulling.
             return lv_color_hex(0xF0F0F5);
-      # Status icon row: WiFi / MQTT / laser / scale.
+      # Status icon row: WiFi / MQTT / sensors (LIS3DH + ultrasonic) / scale.
       - lvgl.label.update:
           id: status_wifi
           text_color: !lambda |-
@@ -1033,17 +953,10 @@ interval:
       - lvgl.label.update:
           id: status_sensors
           text_color: !lambda |-
-            // Combined health for the bus_external sensors that the
-            // device actually depends on: LIS3DH accelerometer (pump
-            // detection — drives shot start/end) and RCWL ultrasonic
-            // (water level — drives the dial).
-            //
-            // The VL53L1X laser is no longer required (ultrasonic
-            // replaced it). If the laser is plugged in it'll publish
-            // alongside but isn't part of this health check.
-            //
-            // LIS3DH healthy = ESPHome I²C transaction completed within
-            // 5 s. Ultrasonic healthy = same.
+            // Combined health for the bus_external sensors: LIS3DH
+            // accelerometer (pump detection — drives shot start/end)
+            // and RCWL ultrasonic (water level — drives the dial).
+            // Each healthy = ESPHome I²C transaction completed within 5 s.
             uint32_t now = millis();
             uint32_t last_accel = id(last_lis3dh_read_ms);
             uint32_t last_us    = id(last_ultrasonic_read_ms);
@@ -1443,37 +1356,6 @@ interval:
             id(ultrasonic_state) = 0;
           }
 
-  # Laser watchdog. The VL53L1X occasionally hangs (I²C bus stuck or
-  # internal state machine wedged) — `on_raw_value` stops firing while
-  # downstream template sensors keep running on the cached state, so the
-  # dial looks fine but the data is frozen. Status icon goes red within
-  # 5 s; if the chip stays silent past 60 s, soft-reboot the ESP and let
-  # init re-run. This usually shakes the chip loose; in the rare case it
-  # doesn't, only a USB unplug fixes it (no XSHUT pin wired).
-  #
-  # Defer the reboot whenever the Acaia is connected OR a shot is in
-  # progress — the user would rather have a stale tank reading than
-  # have a shot interrupted by a sensor watchdog. Once BLE drops and
-  # the shot state machine is idle, the next 5 s tick reboots if the
-  # laser is still silent.
-  #
-  # Becomes redundant when the RCWL-9610 ultrasonic replaces the laser.
-  - interval: 5s
-    then:
-      - if:
-          condition:
-            lambda: |-
-              uint32_t last = id(last_laser_publish_ms);
-              if (last == 0 || (millis() - last) <= 60000) return false;
-              if (id(lunar_ble).connected()) return false;
-              if (id(shot_state) != 0) return false;
-              return true;
-          then:
-            - logger.log:
-                level: WARN
-                format: "Laser silent >60s, BLE idle — auto-rebooting"
-            - lambda: 'App.safe_reboot();'
-
   # AFTER_DRIP plateau emitter. The Acaia stops sending weight notifies
   # once the surface stabilises (its battery-saver behaviour), so the
   # natural sample stream goes quiet within a second or two of the last
@@ -1548,15 +1430,6 @@ interval:
             uint32_t now = millis();
             uint32_t shot_start = id(shot_start_ms);
 
-            // Snapshot the LIVE pump_off before the retrospective scan
-            // potentially overrides it. The raw publisher uses this for
-            // window_hi calculation so it captures the full post-burst
-            // tail, NOT just up to the (potentially much earlier) retro
-            // value. Without this, a flush whose retro fires at +400 ms
-            // would have its post-shot data truncated at +5400 ms even
-            // if live activity ran until +6500 ms.
-            id(live_pump_off_ms_for_window) = id(last_pump_off_ms);
-
             // Retrospective pump-off detection — ENVELOPE-DECLINE scan.
             //
             // Pump_off in physical reality: the moment the lever closes
@@ -1597,7 +1470,7 @@ interval:
               uint16_t cnt = id(accel_ring_count);
               uint16_t widx = id(accel_ring_widx);
               uint16_t start = (cnt < 5000) ? 0 : widx;
-              uint32_t shot_end = id(live_pump_off_ms_for_window) + 5000;
+              uint32_t shot_end = id(last_pump_off_ms) + 5000;
 
               // Envelope state (10-sample sliding RMS = ~100 ms window)
               float    rms_buf[10] = {0.0f};
@@ -1730,46 +1603,6 @@ interval:
                 (unsigned) shot_start, reason,
                 duration / 1000.0f, final_g);
               id(mqtt_client).publish("coffee/shot/end", buf);
-              // Raw-stream publish even on aborts — flushes/blind-baskets
-              // are useful calibration data ("what does an empty pull
-              // look like?"). Dashboard logger writes them too but
-              // marked aborted so the history view ignores them.
-              {
-                coffee_telemetry::RawShotData rd{};
-                rd.accel_ts     = id(accel_ring_ts);
-                rd.accel_mag    = id(accel_ring_mag);
-                rd.accel_count  = id(accel_ring_count);
-                rd.accel_widx   = id(accel_ring_widx);
-                rd.weight_ts    = id(weight_ring_ts);
-                rd.weight_g     = id(weight_ring_g);
-                rd.weight_flow  = id(weight_ring_flow);
-                rd.weight_count = id(weight_ring_count);
-                rd.weight_widx  = id(weight_ring_widx);
-                rd.events_ts    = id(events_ts);
-                rd.events_type  = id(events_type);
-                rd.events_v     = id(events_v);
-                rd.events_count = id(events_count);
-                rd.shot_start_ms     = shot_start;
-                rd.last_pump_off_ms  = id(last_pump_off_ms);
-                rd.live_pump_off_ms  = id(live_pump_off_ms_for_window);
-                rd.first_drop_ms     = id(first_drop_ms);
-                rd.last_drop_ms      = id(last_drop_ms);
-                rd.final_weight_g    = final_g;
-                rd.peak_flow_g_s     = peak;
-                rd.tank_pct_at_start = tankp;
-                rd.duration_ms       = duration;
-                rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
-                rd.lis3dh_max_fss          = id(lis3dh_max_fss);
-                rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
-                rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
-                rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
-                rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
-                rd.aborted           = true;
-                rd.abort_reason      = reason;
-                // Raw publish disabled 2026-05-04 — see on_boot for the why.
-                // coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
-                (void) rd;
-              }
               id(shot_state) = 0;
             } else {
               ESP_LOGI("shot",
@@ -1834,47 +1667,6 @@ interval:
                 std::isnan(tankp) ? -1.0f : tankp,
                 dwell_ms, extras);
               id(mqtt_client).publish("coffee/shot/end", mqtt_buf);
-
-              // Full raw-stream publish for offline analysis. Lives
-              // alongside the summary so the dashboard logger can stitch
-              // them together in the saved shot file. See
-              // coffee_raw_capture.h for schema + chunk format.
-              {
-                coffee_telemetry::RawShotData rd{};
-                rd.accel_ts     = id(accel_ring_ts);
-                rd.accel_mag    = id(accel_ring_mag);
-                rd.accel_count  = id(accel_ring_count);
-                rd.accel_widx   = id(accel_ring_widx);
-                rd.weight_ts    = id(weight_ring_ts);
-                rd.weight_g     = id(weight_ring_g);
-                rd.weight_flow  = id(weight_ring_flow);
-                rd.weight_count = id(weight_ring_count);
-                rd.weight_widx  = id(weight_ring_widx);
-                rd.events_ts    = id(events_ts);
-                rd.events_type  = id(events_type);
-                rd.events_v     = id(events_v);
-                rd.events_count = id(events_count);
-                rd.shot_start_ms     = shot_start;
-                rd.last_pump_off_ms  = id(last_pump_off_ms);
-                rd.live_pump_off_ms  = id(live_pump_off_ms_for_window);
-                rd.first_drop_ms     = id(first_drop_ms);
-                rd.last_drop_ms      = id(last_drop_ms);
-                rd.final_weight_g    = final_g;
-                rd.peak_flow_g_s     = peak;
-                rd.tank_pct_at_start = tankp;
-                rd.duration_ms       = duration;
-                rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
-                rd.lis3dh_max_fss          = id(lis3dh_max_fss);
-                rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
-                rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
-                rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
-                rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
-                rd.aborted           = false;
-                rd.abort_reason      = nullptr;
-                // Raw publish disabled 2026-05-04 — see on_boot for the why.
-                // coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
-                (void) rd;
-              }
             }
           }
 
@@ -2277,8 +2069,6 @@ lvgl:
 
 # Vendored components live in firmware/components/.
 external_components:
-  - source: github://m5k10/vl53l1x_sensor
-    refresh: 1d
   - source:
       type: local
       path: components
@@ -2322,35 +2112,6 @@ sensor:
       interrupt_pin: 1       # chip's INT1 = ESP GPIO4
       initial_high: true
 
-  # Laser tank-level sensor. Polled at 5 Hz — matches the rate the
-  # filter lambda consumes, no faster. Higher rates only burn I²C bus
-  # time and create collision opportunities with ESP32 BLE callbacks
-  # (which keep firing because BLE stays armed for wake-on-Acaia even
-  # when the scale is off). 5 Hz is plenty for a floating target whose
-  # only fast change is a manual refill. LONG distance mode (3.6 m max)
-  # so an open lid produces real readings instead of NaN.
-  - platform: vl53l1x_sensor
-    i2c_id: bus_external
-    address: 0x29
-    name: "Tank Distance"
-    id: tank_distance
-    update_interval: 200ms
-    distance_mode: LONG
-    on_raw_value:
-      - lambda: 'id(last_laser_publish_ms) = millis();'
-
-  # Display-friendly mirrors. The raw sensors keep SI units (m, kg)
-  # because downstream lambdas depend on them.
-  - platform: template
-    name: "Tank Distance (mm)"
-    unit_of_measurement: "mm"
-    accuracy_decimals: 0
-    update_interval: 500ms
-    lambda: |-
-      float d = id(tank_distance).state;
-      if (std::isnan(d)) return NAN;
-      return d * 1000.0f;
-
   # LIS3DH HPF'd accel magnitude. Publishes at 1 Hz so the web UI shows
   # a stable readable number rather than a 50 Hz blur. Useful for
   # calibrating Pump Threshold against real ambient + pump-on values.
@@ -2363,11 +2124,9 @@ sensor:
     lambda: |-
       return id(latest_pump_mag);
 
-  # RCWL-9610 ultrasonic — published for observation alongside the
-  # laser. Not yet driving the dial / tank_pct calibration; comparison
-  # data only until the laser is retired.
+  # RCWL-9610 ultrasonic — water level sensor, drives the dial via tank_pct.
   - platform: template
-    name: "Tank Ultrasonic Distance (mm)"
+    name: "Tank Distance (mm)"
     id: tank_ultrasonic_mm
     unit_of_measurement: "mm"
     accuracy_decimals: 0
@@ -2414,8 +2173,8 @@ sensor:
       // chosen behaviour: "calculate to brim, when we get inside the
       // sensor usable range we say FULL". See docs/calibration.md.
       auto calibrated_pct = [](float d) -> float {
-        const float D_EMPTY = 184.0f;
-        const float D_BRIM  =   6.0f;
+        const float D_EMPTY = ${tank_d_empty};
+        const float D_BRIM  = ${tank_d_brim};
         float pct = 100.0f * (D_EMPTY - d) / (D_EMPTY - D_BRIM);
         if (pct > 100.0f) pct = 100.0f;
         if (pct < 0.0f)   pct = 0.0f;
@@ -2445,8 +2204,6 @@ sensor:
       // MEDIAN of the valid samples. Ultrasonic outliers can go either
       // way (occasional wall reflections read longer than truth; the
       // chip rarely returns shorter), so median is robust against both.
-      // (Compare to laser+float, which used MAX because wobble produced
-      // only-shorter readings.)
       float valids[WIN];
       uint8_t valid_count = 0;
       for (uint8_t i = 0; i < WIN; i++) {

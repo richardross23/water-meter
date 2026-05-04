@@ -6,7 +6,7 @@ fiddling required.
 
 ## Setting up the integration
 
-1. **Add the ESPHome integration in HA**: *Settings → Devices & Services → Add Integration → ESPHome*. Enter `coffee-tank.local`. Port 6053 (default). HA will auto-discover all entities.
+1. **Add the ESPHome integration in HA**: *Settings → Devices & Services → Add Integration → ESPHome*. Enter the device's IP (mDNS is disabled in the firmware to save flash; check your DHCP server or set a router-side reservation). Port 6053 (default). HA will auto-discover all entities.
 2. **(Recommended) Add API encryption** so HA's connection is secure. Edit `firmware/coffee-tank.yaml`:
    ```yaml
    api:
@@ -24,7 +24,7 @@ fiddling required.
 | Entity | What it is |
 |---|---|
 | `sensor.tank_percent_full` | Dial value (0–100; pegs at 100 in FULL state) |
-| `sensor.tank_distance_mm` | Raw VL53L1X reading post-filter |
+| `sensor.tank_distance_mm` | Raw RCWL-9610 ultrasonic reading (filtered, in mm) |
 | `sensor.scale_weight_g` | Live Acaia weight in grams |
 | `sensor.scale_flow` | Live flow rate from Acaia in g/s |
 | `binary_sensor.qmi_motion` | Wake-on-Motion line state |

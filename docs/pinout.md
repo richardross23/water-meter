@@ -7,7 +7,7 @@ Connector: header **P2** on the Waveshare ESP32-S3-Touch-LCD-1.28-B (labelled `G
 | Pin | Signal       | This project       |
 |-----|--------------|--------------------|
 | 1   | GND          | **sensor GND**     |
-| 2   | VSYS (5V)    | unused — don't wire to VL53L1X (would damage it) |
+| 2   | VSYS (5V)    | unused — wire 3V3 (pin 6) to PiicoDev sensors instead |
 | 3   | RUN / RESET  | unused             |
 | 4   | BOOT / GPIO0 | unused             |
 | 5   | GND          | unused (pin 1 already covers GND) |
@@ -56,4 +56,4 @@ Sanity check: the schematic has GND on pins 1 and 5, and the cable has black on 
 **Snip these 8 close to the connector housing** (unused):
 red **1st** (pin 2 — 5V VSYS), green (3), yellow (4), black 2nd (5), green 2nd (9), purple (10), blue (11), grey (12).
 
-> ⚠️ **The two reds are not interchangeable.** Pin 2 (1st red) is 5V VSYS — wiring it to the VL53L1X destroys the sensor (3.5V max). Pin 6 (2nd red) is 3V3 and is the one we want. The two reds are separated by black + red sequence, so the 3V3 red is sandwiched between **black (pos 5)** and **brown (pos 7)** — use that as your visual landmark.
+> **The two reds are not interchangeable.** Pin 2 (1st red) is 5V VSYS — both the RCWL-9610 ultrasonic and the LIS3DH accel run on 3V3 (max 3.6 V on the LIS3DH; the PiicoDev RCWL is 3.3 V). Pin 6 (2nd red) is 3V3 and is the one we want. The two reds are separated by black + red sequence, so the 3V3 red is sandwiched between **black (pos 5)** and **brown (pos 7)** — use that as your visual landmark.
