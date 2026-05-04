@@ -15,8 +15,23 @@ substitutions:
 esphome:
   name: $devicename
   friendly_name: $friendname
+  includes:
+    # Raw shot archive: per-shot LittleFS persistence, chunked MQTT
+    # publish, and ack-driven cleanup. The dashboard publishes back on
+    # coffee/shot/ack/<shot_id> when it has fully reassembled and
+    # stored a shot; the device then deletes the local file. Files
+    # without an ack survive reboots and get re-published when the
+    # MQTT broker reconnects.
+    - coffee_raw_capture.h
   platformio_options:
     board_build.flash_mode: dio       # required by the SensorLib QMI8658 backend
+    # LittleFS depends on FS (vfs_api.h). Without explicit lib_deps
+    # PlatformIO doesn't propagate FS's include path into LittleFS's
+    # compile unit and the build fails on `#include <LittleFS.h>` in
+    # coffee_raw_capture.h. Listing both forces deep-resolve.
+    lib_deps:
+      - FS
+      - LittleFS
     # Custom partition layout — larger OTA slots than ESPHome's default
     # (reclaims flash at the chip's tail). Bypassing the esp32: partitions:
     # config because under Arduino, ESPHome rewrites the auto-generated
@@ -98,6 +113,16 @@ esphome:
                    (unsigned)(EVENTS_N * (sizeof(uint32_t)+sizeof(uint8_t)+sizeof(float))),
                    (unsigned)(GAP_N * (sizeof(uint32_t)+sizeof(uint16_t))),
                    ok ? "OK" : "ALLOC FAILED — retro pump-off scan disabled");
+      # Raw archive bring-up: mount LittleFS on the "shots" partition
+      # and register HTTP routes (GET /shots, GET /shots/<id>.json).
+      # See coffee_raw_capture.h for the full design including the
+      # ack-driven cleanup. persist_setup_http needs the web_server_base
+      # so it can hook handlers into the same AsyncWebServer instance
+      # the bundled UI lives on; the explicit web_server_base: block
+      # below exposes the right id for that.
+      - lambda: |-
+          coffee_telemetry::persist_init();
+          coffee_telemetry::persist_setup_http(id(shot_archive_web));
 
 # Persistent runtime state. All non-restore — boot resets to defaults.
 globals:
@@ -518,10 +543,94 @@ mqtt:
           static char buf[8];
           snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
           return buf;
+    # Re-publish any unacked shots persisted to flash. Each call walks
+    # /shots/ on LittleFS, sends each shot through the same chunked
+    # MQTT path as a fresh shot, and emits a QoS-1 completion marker.
+    # Acked shots get deleted by the subscribe callback registered in
+    # on_boot below; what remains here is by definition unacked, so we
+    # send everything we find. Bounded internally to 32 shots per call
+    # to avoid pinning the loop task.
+    # Diagnostic beacon BEFORE the replay — uses YAML mqtt.publish
+    # action (same mechanism as the working water_pct above) instead
+    # of the raw lambda publish. If THIS appears on the broker but
+    # the replay still doesn't fire chunks, the issue is inside
+    # persist_replay_unacked. If THIS doesn't appear, the lambda
+    # ordering itself is the issue.
+    # Subscribe FIRST — subscribe() queues internally if MQTT state
+    # isn't yet fully CONNECTED, and resubscribe_subscriptions_ retries
+    # later. Safe to fire immediately on the connect-trigger event.
+    - lambda: |-
+        id(mqtt_client).subscribe(
+          "coffee/shot/ack/+",
+          [](const std::string &topic, const std::string &payload) {
+            const char *t = topic.c_str();
+            const char *last_slash = strrchr(t, '/');
+            if (last_slash == nullptr) return;
+            long shot_id_l = atol(last_slash + 1);
+            if (shot_id_l <= 0) {
+              ESP_LOGW("rawcap", "ack: ignoring unparseable topic %s", t);
+              return;
+            }
+            coffee_telemetry::persist_delete((uint32_t) shot_id_l);
+          });
+    # CRITICAL DELAY — ESPHome's MQTT on_connect trigger fires from
+    # the backend's MQTT_EVENT_CONNECTED handler BEFORE the next loop
+    # tick where MQTTClientComponent.state_ is set to CONNECTED.
+    # In that gap, MQTTClientComponent::publish() does
+    #   if (!this->is_connected()) return false;
+    # so every mqtt.publish action runs but silently fails. The 3 s
+    # wait lets check_connected() run, set state_ = CONNECTED, fire
+    # resubscribe + send_device_info, and only THEN do our publishes.
+    - delay: 3s
+    # Now MQTT is fully connected — publishes actually go through.
+    # Replay any unacked shots persisted to flash. Beacon before/after
+    # so the broker logs show whether the chain ran end-to-end.
+    - mqtt.publish:
+        topic: coffee/device/debug
+        payload: "replay-enter"
+        retain: true
+    - lambda: |-
+        size_t n = coffee_telemetry::persist_replay_unacked(id(mqtt_client));
+        ESP_LOGI("rawcap", "on_connect: replay returned n=%u", (unsigned) n);
+    - mqtt.publish:
+        topic: coffee/device/debug
+        payload: "replay-done"
+        retain: true
+
+# Explicit web_server_base id so coffee_raw_capture's persist_setup_http
+# can register the /shots HTTP routes onto the same AsyncWebServer
+# instance the bundled UI uses.
+web_server_base:
+  id: shot_archive_web
 
 web_server:
   port: 80
   version: 3
+  # Espresso theme: light-DOM CSS variables / cascade overrides served
+  # at /0.css, plus a shadow-DOM-piercing <style> injector at /0.js so
+  # the theme reaches inside the bundled Lit web components.
+  css_include: web_overrides.css
+  js_include: web_overrides.js
+  # Logical grouping in the dashboard. Without these, web_server v3 sorts
+  # everything alphabetically across all entity types — the Calibrate
+  # buttons end up far below their matching number fields, etc. Groups
+  # let buttons sit immediately next to their related numbers.
+  sorting_groups:
+    - id: sg_tank
+      name: "Tank"
+      sorting_weight: 10
+    - id: sg_pump
+      name: "Pump / Shot Detection"
+      sorting_weight: 20
+    - id: sg_scale
+      name: "Scale"
+      sorting_weight: 30
+    - id: sg_display
+      name: "Display"
+      sorting_weight: 40
+    - id: sg_diag
+      name: "Diagnostics"
+      sorting_weight: 50
 
 wifi:
   ssid: !secret wifi_ssid
@@ -544,7 +653,10 @@ number:
     initial_value: 85   # above this, dial shows FULL with the full green ring
     optimistic: true
     restore_value: true
-    mode: box
+    mode: slider
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 60
 
   # Pump-detection threshold: hardware-HPF'd accel magnitude in g. The
   # LIS3DH reports the band-pass-filtered (≥ ~44 Hz) signal, so static
@@ -562,7 +674,10 @@ number:
     initial_value: 0.005
     optimistic: true
     restore_value: true
-    mode: box
+    mode: slider
+    web_server:
+      sorting_group_id: sg_pump
+      sorting_weight: 30
 
   # "Engage" sample count out of the 50-sample / 1 s sliding window.
   # Pump fills almost any reasonable window once threshold is crossed;
@@ -576,7 +691,86 @@ number:
     initial_value: 30
     optimistic: true
     restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: sg_pump
+      sorting_weight: 40
+
+  # Tank calibration — two-point linear (0% + 50%). The sensor sees the
+  # water surface from above, so SMALLER distance = HIGHER fill. Capture
+  # via the buttons below or type measured values directly. See
+  # docs/calibration.md for the physical procedure.
+  #
+  # initial_value defaults are the maintainer's Synchronika baseline so
+  # the dial does something sensible before any user calibration.
+  - platform: template
+    name: "Tank Cal — Empty (mm)"
+    id: tank_cal_d_empty_mm
+    unit_of_measurement: "mm"
+    min_value: 30
+    max_value: 500
+    step: 0.1
+    initial_value: 184
+    optimistic: true
+    restore_value: true
     mode: box
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 30
+  - platform: template
+    name: "Tank Cal — 50% (mm)"
+    id: tank_cal_d_50_mm
+    unit_of_measurement: "mm"
+    min_value: 30
+    max_value: 500
+    step: 0.1
+    initial_value: 95
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 50
+
+# Calibration capture buttons — write the current smoothed ultrasonic
+# reading (median over the rolling 10-sample buffer) into the matching
+# number entity. NaN / out-of-range readings are rejected so a bad
+# capture can't poison the saved calibration.
+button:
+  - platform: template
+    name: "Calibrate Tank: Empty"
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 40
+    on_press:
+      then:
+        - lambda: |-
+            float d = id(last_valid_distance_mm);
+            if (std::isnan(d) || d < 30.0f || d > 500.0f) {
+              ESP_LOGW("cal", "empty cal rejected — invalid reading %.1f mm", d);
+              return;
+            }
+            ESP_LOGI("cal", "Tank empty calibrated at %.1f mm", d);
+        - number.set:
+            id: tank_cal_d_empty_mm
+            value: !lambda 'return id(last_valid_distance_mm);'
+  - platform: template
+    name: "Calibrate Tank: 50%"
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 55
+    on_press:
+      then:
+        - lambda: |-
+            float d = id(last_valid_distance_mm);
+            if (std::isnan(d) || d < 30.0f || d > 500.0f) {
+              ESP_LOGW("cal", "50%% cal rejected — invalid reading %.1f mm", d);
+              return;
+            }
+            ESP_LOGI("cal", "Tank 50%% calibrated at %.1f mm", d);
+        - number.set:
+            id: tank_cal_d_50_mm
+            value: !lambda 'return id(last_valid_distance_mm);'
 
 i2c:
   # Internal: CST816 touch (0x15) + QMI8658 IMU (0x6B). On-PCB, fixed pins.
@@ -778,6 +972,9 @@ light:
     id: back_light
     restore_mode: ALWAYS_ON
     default_transition_length: 0s
+    web_server:
+      sorting_group_id: sg_display
+      sorting_weight: 10
 
 # Wake-on-Motion line from the QMI8658 (chip's INT1 → ESP GPIO4). The chip
 # self-monitors accel in silicon and only raises this line on motion above
@@ -792,6 +989,9 @@ binary_sensor:
         pullup: true
     name: "QMI Motion"
     id: qmi8658_motion
+    web_server:
+      sorting_group_id: sg_diag
+      sorting_weight: 10
     on_state:
       - lambda: |-
           // Either edge counts — bump the idle timer to wake the display.
@@ -804,6 +1004,9 @@ binary_sensor:
     name: "Pump Running"
     id: pump_running_bs
     lambda: 'return id(pump_running);'
+    web_server:
+      sorting_group_id: sg_pump
+      sorting_weight: 10
 
 interval:
   # 20 Hz animation tick — eases displayed values toward the sensor states.
@@ -1603,6 +1806,48 @@ interval:
                 (unsigned) shot_start, reason,
                 duration / 1000.0f, final_g);
               id(mqtt_client).publish("coffee/shot/end", buf);
+              // Raw archive (abort path): persist + chunked MQTT publish
+              // + QoS-1 completion marker. Aborts are tuning gold (what
+              // does an empty pull look like?) so they get the same
+              // treatment as real shots. The dashboard can filter by
+              // the aborted flag in the JSON if it doesn't want them.
+              if (duration >= 1500) {
+                coffee_telemetry::RawShotData rd{};
+                rd.accel_ts     = id(accel_ring_ts);
+                rd.accel_mag    = id(accel_ring_mag);
+                rd.accel_count  = id(accel_ring_count);
+                rd.accel_widx   = id(accel_ring_widx);
+                rd.weight_ts    = id(weight_ring_ts);
+                rd.weight_g     = id(weight_ring_g);
+                rd.weight_flow  = id(weight_ring_flow);
+                rd.weight_count = id(weight_ring_count);
+                rd.weight_widx  = id(weight_ring_widx);
+                rd.events_ts    = id(events_ts);
+                rd.events_type  = id(events_type);
+                rd.events_v     = id(events_v);
+                rd.events_count = id(events_count);
+                rd.shot_start_ms     = shot_start;
+                rd.last_pump_off_ms  = id(last_pump_off_ms);
+                rd.live_pump_off_ms  = id(last_pump_off_ms);   // retro path doesn't run for aborts
+                rd.first_drop_ms     = id(first_drop_ms);
+                rd.last_drop_ms      = id(last_drop_ms);
+                rd.final_weight_g    = final_g;
+                rd.peak_flow_g_s     = peak;
+                rd.tank_pct_at_start = tankp;
+                rd.duration_ms       = duration;
+                rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
+                rd.lis3dh_max_fss          = id(lis3dh_max_fss);
+                rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
+                rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
+                rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
+                rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
+                rd.aborted           = true;
+                rd.abort_reason      = reason;
+                coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+              } else {
+                ESP_LOGI("shot", "abort %.1fs < 1.5s: skipping raw publish + persist",
+                         duration / 1000.0f);
+              }
               id(shot_state) = 0;
             } else {
               ESP_LOGI("shot",
@@ -1667,6 +1912,44 @@ interval:
                 std::isnan(tankp) ? -1.0f : tankp,
                 dwell_ms, extras);
               id(mqtt_client).publish("coffee/shot/end", mqtt_buf);
+
+              // Raw archive (real shot path): persist + chunked MQTT
+              // publish + QoS-1 completion marker. The on-disk file is
+              // canonical; MQTT is best-effort live delivery, the
+              // dashboard's ack on coffee/shot/ack/<shot_id> will
+              // delete the local file once it has the data.
+              coffee_telemetry::RawShotData rd{};
+              rd.accel_ts     = id(accel_ring_ts);
+              rd.accel_mag    = id(accel_ring_mag);
+              rd.accel_count  = id(accel_ring_count);
+              rd.accel_widx   = id(accel_ring_widx);
+              rd.weight_ts    = id(weight_ring_ts);
+              rd.weight_g     = id(weight_ring_g);
+              rd.weight_flow  = id(weight_ring_flow);
+              rd.weight_count = id(weight_ring_count);
+              rd.weight_widx  = id(weight_ring_widx);
+              rd.events_ts    = id(events_ts);
+              rd.events_type  = id(events_type);
+              rd.events_v     = id(events_v);
+              rd.events_count = id(events_count);
+              rd.shot_start_ms     = shot_start;
+              rd.last_pump_off_ms  = id(last_pump_off_ms);
+              rd.live_pump_off_ms  = id(last_pump_off_ms);
+              rd.first_drop_ms     = id(first_drop_ms);
+              rd.last_drop_ms      = id(last_drop_ms);
+              rd.final_weight_g    = final_g;
+              rd.peak_flow_g_s     = peak;
+              rd.tank_pct_at_start = tankp;
+              rd.duration_ms       = duration;
+              rd.lis3dh_overruns_total   = id(lis3dh_overruns_total);
+              rd.lis3dh_max_fss          = id(lis3dh_max_fss);
+              rd.lis3dh_gap_count_total  = id(lis3dh_gap_count_total);
+              rd.lis3dh_gap_ring_ts      = id(lis3dh_gap_ring_ts);
+              rd.lis3dh_gap_ring_ms      = id(lis3dh_gap_ring_ms);
+              rd.lis3dh_gap_widx         = id(lis3dh_gap_widx);
+              rd.aborted           = false;
+              rd.abort_reason      = nullptr;
+              coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
             }
           }
 
@@ -2081,6 +2364,9 @@ text_sensor:
     id: last_reset_reason
     icon: "mdi:restart-alert"
     update_interval: 60s
+    web_server:
+      sorting_group_id: sg_diag
+      sorting_weight: 20
     lambda: |-
       esp_reset_reason_t r = esp_reset_reason();
       switch (r) {
@@ -2121,6 +2407,9 @@ sensor:
     unit_of_measurement: "g"
     accuracy_decimals: 4
     update_interval: 1s
+    web_server:
+      sorting_group_id: sg_pump
+      sorting_weight: 20
     lambda: |-
       return id(latest_pump_mag);
 
@@ -2131,6 +2420,9 @@ sensor:
     unit_of_measurement: "mm"
     accuracy_decimals: 0
     update_interval: 1s
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 10
     lambda: |-
       return id(latest_ultrasonic_mm);
 
@@ -2141,6 +2433,9 @@ sensor:
     unit_of_measurement: "g"
     accuracy_decimals: 1
     update_interval: 200ms
+    web_server:
+      sorting_group_id: sg_scale
+      sorting_weight: 10
     lambda: |-
       float w = id(scale_weight_kg).state;
       if (std::isnan(w)) return NAN;
@@ -2149,6 +2444,9 @@ sensor:
   - platform: template
     name: "Tank Percent Full"
     id: tank_pct
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 20
     # No state_topic here — the auto-publish on every state change at
     # 5 Hz is the main culprit for synchronous MQTT-publish stalls that
     # block the main loop and overflow BLE callback queues. The dial
@@ -2173,9 +2471,23 @@ sensor:
       // chosen behaviour: "calculate to brim, when we get inside the
       // sensor usable range we say FULL". See docs/calibration.md.
       auto calibrated_pct = [](float d) -> float {
-        const float D_EMPTY = ${tank_d_empty};
-        const float D_BRIM  = ${tank_d_brim};
-        float pct = 100.0f * (D_EMPTY - d) / (D_EMPTY - D_BRIM);
+        // Two-point linear: 0% at d_empty, 50% at d_50. The slope is
+        // pinned by those two points and we extrapolate to 100% at the
+        // brim — which the sensor can't see directly because brim is
+        // inside the chip's ~30 mm dead zone (handled by the all-NaN
+        // → FULL fallback in the trust gate below).
+        //
+        // Falls back to YAML-substitution defaults if either runtime
+        // value is NaN (first boot before the number entities have
+        // initialised) or the order is invalid (d_empty must be > d_50
+        // — water closer to sensor = smaller distance = higher fill).
+        float d_empty = id(tank_cal_d_empty_mm).state;
+        float d_50    = id(tank_cal_d_50_mm).state;
+        if (std::isnan(d_empty) || std::isnan(d_50) || d_empty <= d_50) {
+          d_empty = ${tank_d_empty};
+          d_50    = (${tank_d_empty} + ${tank_d_brim}) / 2.0f;
+        }
+        float pct = 50.0f * (d_empty - d) / (d_empty - d_50);
         if (pct > 100.0f) pct = 100.0f;
         if (pct < 0.0f)   pct = 0.0f;
         return pct;
@@ -2253,6 +2565,9 @@ sensor:
     weight:
       id: scale_weight_kg
       name: "Scale Weight"
+      web_server:
+        sorting_group_id: sg_scale
+        sorting_weight: 20
       filters:
         - lambda: |-
             // Scale weight handler. The shot state machine is now
@@ -2346,6 +2661,9 @@ sensor:
       id: scale_flow
       name: "Scale Flow"
       state_topic: coffee/scale/flow
+      web_server:
+        sorting_group_id: sg_scale
+        sorting_weight: 30
       filters:
         - lambda: |-
             // Mirror for the weight filter's MQTT publish (avoids a cross-

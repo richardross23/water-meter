@@ -37,6 +37,11 @@ const THEME_CSS = `
     color: var(--text-primary, #f3e6d3) !important;
     font-optical-sizing: auto;
     font-variant-numeric: tabular-nums;
+    /* Re-define inside every shadow root: the bundle's components set
+     * their own --primary-color: #03a9f4 on :host, which beats anything
+     * we declare on outer-document :root. Reasserting on :host here
+     * inside the shadow CSS wins because we're at the same scope. */
+    --primary-color: var(--crema, #d4a574) !important;
   }
   /* Mono only where we explicitly want it */
   input[type=number], input[type=text],
@@ -250,7 +255,13 @@ const THEME_CSS = `
     background: transparent !important;
     cursor: pointer !important;
     height: 14px !important;
-    width: calc(100% - 3rem) !important;
+    /* Width: must be 100% of .slider-wrap. The bundle's bubble-positioning
+     * JS sets the value bubble at calc(PCT% + (10 - PCT*0.2)px), where
+     * PCT is relative to .slider-wrap. If the input is narrower than its
+     * parent (e.g. width: calc(100% - 3rem)), the thumb's pixel position
+     * no longer matches the bubble's, and the bubble drifts off the
+     * thumb proportionally to slider value. */
+    width: 100% !important;
     margin: 0 !important;
   }
   /* Track — embossed groove */
@@ -391,9 +402,53 @@ const THEME_CSS = `
       0 0 0 3px var(--crema-soft, rgba(212,165,116,0.15)) !important;
   }
 
-  /* ── SWITCHES (binary) ── */
-  .sw, [class*="switch"] {
-    cursor: pointer !important;
+  /* ── SWITCHES (binary toggle) ── ESPHome v3 esp-switch component
+   * renders <label class="switch"><input type="checkbox"><span class="slider round">.
+   * Bundle's own CSS hard-codes #03a9f4 for the "on" state in a few
+   * places; override every selector we know of so the toggle reads as
+   * a tactile espresso-machine switch. */
+  .sw, [class*="switch"] { cursor: pointer !important; }
+  /* Breathing room when a switch lives next to a slider on the same
+   * row (light entities render slider + toggle inline; the bundle's
+   * default packs them tight so the slider thumb's bubble overlaps
+   * the toggle and the max-value label gets squeezed underneath). */
+  .switch {
+    margin-left: 1.5rem !important;
+    flex-shrink: 0 !important;
+  }
+  /* Track — off state */
+  .switch .slider, .switch .slider.round {
+    background-color: var(--bg-elevated-2, #1d1610) !important;
+    border: 1px solid var(--line-medium, rgba(168,117,76,0.22)) !important;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.5) !important;
+    transition: background-color var(--duration, 300ms) var(--easing, ease) !important;
+  }
+  /* Thumb circle — off state (cool latte) */
+  .switch .slider:before {
+    background-color: var(--text-muted, #93745a) !important;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.6) !important;
+    transition: transform var(--duration, 300ms) var(--easing, ease),
+                background-color var(--duration, 300ms) var(--easing, ease) !important;
+  }
+  /* Track — on state (crema glow) */
+  .switch input:checked + .slider {
+    background-color: var(--crema-soft, rgba(212,165,116,0.15)) !important;
+    border-color: var(--crema, #d4a574) !important;
+    box-shadow:
+      inset 0 1px 2px rgba(0,0,0,0.4),
+      0 0 12px var(--crema-glow, rgba(212,165,116,0.32)) !important;
+  }
+  /* Thumb circle — on state (full crema) */
+  .switch input:checked + .slider:before {
+    background-color: var(--crema, #d4a574) !important;
+    box-shadow:
+      0 1px 3px rgba(0,0,0,0.6),
+      0 0 8px var(--crema-glow, rgba(212,165,116,0.32)) !important;
+  }
+  /* Focus ring */
+  .switch input:focus-visible + .slider {
+    outline: 2px solid var(--crema-glow, rgba(212,165,116,0.32)) !important;
+    outline-offset: 2px !important;
   }
 
   /* ── LOGS PANEL — instrument-cluster glass ── */
