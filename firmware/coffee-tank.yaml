@@ -185,14 +185,6 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
-  # UTC seconds-since-epoch captured at shot_start (compensated for
-  # backdate offset). 0 = NTP not synced when shot started; payload
-  # omits the field rather than emit a garbage timestamp. The
-  # dashboard treats absent shot_start_utc as "use receive time".
-  - id: shot_start_utc
-    type: uint32_t
-    initial_value: '0'
-    restore_value: false
   # First detectable weight rise during EXTRACT (g > 0.5). Used at
   # finalise to compute dwell_ms = first_drop_ms − shot_start_ms.
   # Reset to 0 at IDLE→EXTRACT.
@@ -1454,25 +1446,16 @@ interval:
                 if (id(shot_state) == 0) {
                   id(shot_state) = 2;
                   id(shot_start_ms) = backdate_ts;
-                  // UTC wallclock for the shot_start moment. time(NULL)
-                  // returns the SNTP-synced clock. Subtract the backdate
-                  // offset (≤ 3 s) so the wallclock matches when the
-                  // pump actually started, not when the gate confirmed.
-                  // Sanity-check NTP sync — pre-sync time() returns
-                  // either 0 or near-epoch. 1700000000 = 2023-11-14
-                  // (earliest plausible boot time after open-source
-                  // release); reject anything below as not-yet-synced.
-                  // Fully-qualified ::time — adding the SNTP component
-                  // brings esphome::time into scope, which shadows the
-                  // C library function and causes an "ambiguous reference"
-                  // compile error without the leading ::.
-                  time_t now_utc = ::time(NULL);
-                  if (now_utc > 1700000000) {
-                    uint32_t backdate_age_s = (ts - backdate_ts) / 1000;
-                    id(shot_start_utc) = (uint32_t) now_utc - backdate_age_s;
-                  } else {
-                    id(shot_start_utc) = 0;  // NTP not synced — omit downstream
-                  }
+                  // shot_start_utc is computed at finalise time, not
+                  // here. Reason: if the user pulls a shot within ~5 s
+                  // of cold-boot, SNTP hasn't synced yet and time()
+                  // returns garbage. By finalise (shot_end + 5 s
+                  // after-drip + envelope retro scan, typically 30+ s
+                  // post-shot_start), SNTP is virtually always synced.
+                  // We then compute backwards from current UTC and
+                  // millis() delta to recover the true brew moment.
+                  // See the rd.shot_start_utc lambda in the finalise
+                  // path below.
                   id(peak_weight_g) = 0.0f;
                   id(peak_flow_g_s) = 0.0f;
                   id(first_drop_ms) = 0;
@@ -1865,7 +1848,20 @@ interval:
                 rd.events_v     = id(events_v);
                 rd.events_count = id(events_count);
                 rd.shot_start_ms     = shot_start;
-                rd.shot_start_utc    = id(shot_start_utc);   // 0 if NTP wasn't synced — schema-3 omit
+                // Compute UTC wallclock at finalise time and back-
+                // compensate to the actual shot_start moment. SNTP
+                // has had ~30+ s to sync by now even on cold boot.
+                // If still not synced, leave 0 — JSON builder omits
+                // the field, dashboard falls back to receive time.
+                {
+                  auto t = id(sntp_time).now();
+                  if (t.is_valid()) {
+                    uint32_t elapsed_s = (millis() - shot_start) / 1000;
+                    rd.shot_start_utc = (uint32_t) t.timestamp - elapsed_s;
+                  } else {
+                    rd.shot_start_utc = 0;
+                  }
+                }
                 rd.last_pump_off_ms  = id(last_pump_off_ms);
                 rd.live_pump_off_ms  = id(last_pump_off_ms);   // retro path doesn't run for aborts
                 rd.first_drop_ms     = id(first_drop_ms);
@@ -1972,7 +1968,18 @@ interval:
               rd.events_v     = id(events_v);
               rd.events_count = id(events_count);
               rd.shot_start_ms     = shot_start;
-              rd.shot_start_utc    = id(shot_start_utc);   // 0 if NTP wasn't synced — schema-3 omit
+              // Compute UTC wallclock at finalise time and back-
+              // compensate to the actual shot_start moment. See the
+              // matching block in the abort path above for rationale.
+              {
+                auto t = id(sntp_time).now();
+                if (t.is_valid()) {
+                  uint32_t elapsed_s = (millis() - shot_start) / 1000;
+                  rd.shot_start_utc = (uint32_t) t.timestamp - elapsed_s;
+                } else {
+                  rd.shot_start_utc = 0;
+                }
+              }
               rd.last_pump_off_ms  = id(last_pump_off_ms);
               rd.live_pump_off_ms  = id(last_pump_off_ms);
               rd.first_drop_ms     = id(first_drop_ms);
