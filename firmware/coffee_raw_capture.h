@@ -73,7 +73,12 @@ static const char *const RAW_TAG = "rawcap";
 // so axis decomposition adds no information for analysis). Capture rate
 // bumped to 100 Hz via FIFO drain on the LIS3DH (was ~12 Hz polling
 // single sample). Schema v1 had per-axis arrays + 20 Hz target poll.
-static constexpr int      RAW_SCHEMA_VERSION = 2;
+// Schema 3 (additive): adds optional shot_start_utc field — UTC seconds
+// since epoch captured at shot_start when SNTP is synced. Lets the
+// dashboard synthesise correct history filenames for shots that arrive
+// only via replay-on-reconnect (broker outage). Field is omitted when
+// NTP isn't yet synced; dashboard falls back to receive time.
+static constexpr int      RAW_SCHEMA_VERSION = 3;
 static constexpr size_t   RAW_BUILD_CAP      = 200000;  // PSRAM JSON build buffer (raised for 100 Hz mag arrays)
 static constexpr size_t   RAW_CHUNK_BYTES    = 3500;    // safe under esp-mqtt's 4 KB cap (incl. envelope + protocol)
 static constexpr uint32_t RAW_PRE_WINDOW_MS  = 10000;   // ambient context before shot_start
@@ -149,6 +154,7 @@ struct RawShotData {
 
   // shot context (denormalised here for the JSON header section).
   uint32_t shot_start_ms;
+  uint32_t shot_start_utc;       // 0 if NTP not synced — field omitted
   uint32_t last_pump_off_ms;     // post retro override (canonical)
   uint32_t live_pump_off_ms;     // pre-retro, for window_hi calculation
                                   // — ensures post-burst tail isn't
@@ -231,6 +237,13 @@ inline size_t raw_build_json(char *buf, size_t cap, uint32_t shot_id,
          d.aborted ? "true" : "false");
   if (d.aborted && d.abort_reason) {
     COFFEE_RAW_APPEND(",\"abort_reason\":\"%s\"", d.abort_reason);
+  }
+  // shot_start_utc — only emitted if SNTP was synced when the shot
+  // started (caller passes 0 if not). Lets the dashboard correctly
+  // anchor history filenames for shots that arrive via reconnect
+  // replay rather than the live MQTT stream.
+  if (d.shot_start_utc != 0) {
+    COFFEE_RAW_APPEND(",\"shot_start_utc\":%u", (unsigned) d.shot_start_utc);
   }
   COFFEE_RAW_APPEND(",\"summary\":{\"duration_ms\":%u,\"final_weight_g\":%.2f,"
          "\"peak_flow_g_s\":%.2f,\"tank_pct_at_start\":%.0f,"

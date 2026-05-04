@@ -185,6 +185,14 @@ globals:
     type: uint32_t
     initial_value: '0'
     restore_value: false
+  # UTC seconds-since-epoch captured at shot_start (compensated for
+  # backdate offset). 0 = NTP not synced when shot started; payload
+  # omits the field rather than emit a garbage timestamp. The
+  # dashboard treats absent shot_start_utc as "use receive time".
+  - id: shot_start_utc
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
   # First detectable weight rise during EXTRACT (g > 0.5). Used at
   # finalise to compute dwell_ms = first_drop_ms − shot_start_ms.
   # Reset to 0 at IDLE→EXTRACT.
@@ -511,6 +519,17 @@ api:
   reboot_timeout: 0s   # don't self-reboot without an API client; we use MQTT
 ota:
   - platform: esphome
+
+# SNTP — used to stamp every raw shot payload with shot_start_utc so
+# the dashboard can synthesise correct history-row filenames for shots
+# that miss the live MQTT stream and only land via replay-on-reconnect.
+# Without this, replayed shots have no anchor for actual brew time
+# (only millis-since-boot). We never block on sync — if NTP hasn't
+# returned by the time a shot starts, the field is omitted from the
+# payload and the dashboard falls back to receive-time.
+time:
+  - platform: sntp
+    id: sntp_time
 
 # MQTT — real-time shot telemetry to a Mosquitto broker on the LAN.
 # Reconnect is silent retry; the device runs fully without a broker.
@@ -1435,6 +1454,25 @@ interval:
                 if (id(shot_state) == 0) {
                   id(shot_state) = 2;
                   id(shot_start_ms) = backdate_ts;
+                  // UTC wallclock for the shot_start moment. time(NULL)
+                  // returns the SNTP-synced clock. Subtract the backdate
+                  // offset (≤ 3 s) so the wallclock matches when the
+                  // pump actually started, not when the gate confirmed.
+                  // Sanity-check NTP sync — pre-sync time() returns
+                  // either 0 or near-epoch. 1700000000 = 2023-11-14
+                  // (earliest plausible boot time after open-source
+                  // release); reject anything below as not-yet-synced.
+                  // Fully-qualified ::time — adding the SNTP component
+                  // brings esphome::time into scope, which shadows the
+                  // C library function and causes an "ambiguous reference"
+                  // compile error without the leading ::.
+                  time_t now_utc = ::time(NULL);
+                  if (now_utc > 1700000000) {
+                    uint32_t backdate_age_s = (ts - backdate_ts) / 1000;
+                    id(shot_start_utc) = (uint32_t) now_utc - backdate_age_s;
+                  } else {
+                    id(shot_start_utc) = 0;  // NTP not synced — omit downstream
+                  }
                   id(peak_weight_g) = 0.0f;
                   id(peak_flow_g_s) = 0.0f;
                   id(first_drop_ms) = 0;
@@ -1827,6 +1865,7 @@ interval:
                 rd.events_v     = id(events_v);
                 rd.events_count = id(events_count);
                 rd.shot_start_ms     = shot_start;
+                rd.shot_start_utc    = id(shot_start_utc);   // 0 if NTP wasn't synced — schema-3 omit
                 rd.last_pump_off_ms  = id(last_pump_off_ms);
                 rd.live_pump_off_ms  = id(last_pump_off_ms);   // retro path doesn't run for aborts
                 rd.first_drop_ms     = id(first_drop_ms);
@@ -1933,6 +1972,7 @@ interval:
               rd.events_v     = id(events_v);
               rd.events_count = id(events_count);
               rd.shot_start_ms     = shot_start;
+              rd.shot_start_utc    = id(shot_start_utc);   // 0 if NTP wasn't synced — schema-3 omit
               rd.last_pump_off_ms  = id(last_pump_off_ms);
               rd.live_pump_off_ms  = id(last_pump_off_ms);
               rd.first_drop_ms     = id(first_drop_ms);
