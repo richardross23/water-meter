@@ -104,8 +104,10 @@ list.
 | | |
 |---|---|
 | **Python 3.9+** | ESPHome runs on it. `python3 --version` to check. |
-| **ESPHome 2025.5+** | `pipx install esphome` (recommended) or `brew install esphome`. |
+| **ESPHome 2025.5+** | Required — older versions don't support `web_server.sorting_groups`, `mode: slider` on number entities, or some of the LVGL features used here. `pipx install esphome` (recommended) or `brew install esphome`. |
 | **USB-to-serial driver** | Waveshare ESP32-S3-Touch-LCD-1.28-B uses a CH343P chip. macOS auto-detects (look for `/dev/cu.usbmodem*`). Windows: install the [WCH CH343 driver](https://www.wch-ic.com/downloads/CH343SER_ZIP.html). Linux: kernel 5.9+ has it built in. |
+| **Linux serial port group** | Linux only: `sudo usermod -aG dialout $USER` then **log out and back in** so the new group membership takes effect. Without this, `esphome run` fails with "Permission denied: '/dev/ttyUSB0'" or similar. |
+| **Decent USB-C power supply** | The whole stack (LCD backlight + WiFi + BLE + LIS3DH + RCWL + ESP-S3) draws up to ~500 mA peak. A wall-wart marked 5 V / 1 A is fine. Junky 5 V / 500 mA supplies cause brownout reboot loops that look like firmware bugs but aren't. |
 | **MQTT broker** *(optional)* | Mosquitto on the LAN if you want telemetry. Drop the `mqtt: !include packages/mqtt.yaml` line in your top-level YAML to skip. |
 | **Home Assistant** *(optional)* | The device exposes a native ESPHome API. HA auto-discovers it. See [`docs/home-assistant.md`](docs/home-assistant.md). |
 
@@ -153,6 +155,39 @@ esphome run firmware/examples/water-tank-headless.yaml --device /dev/cu.usbmodem
 After first boot, calibrate the tank — see the [Hardware
 assembly](#hardware-assembly--ultrasonic-sensor) section below or
 [`docs/calibration.md`](docs/calibration.md) for full detail.
+
+### Things to know before you flash
+
+**Triple-check WiFi credentials in `secrets.yaml`.** If the device boots
+with bad creds, it can't connect to the network — and OTA needs the
+network — so recovery means another USB session to reflash with the
+fixed `secrets.yaml`. Cheap to avoid, mildly annoying to recover from.
+Keep the USB cable handy until you've confirmed the device shows up at
+its expected IP.
+
+**Custom partition table requires USB the first time.** This firmware
+ships a custom `partitions.csv` (8 MB flash split into two 1.94 MB OTA
+slots + a 4 MB raw-shot archive partition). The bootloader writes the
+partition table on full USB flash; OTA only updates the app slot. If
+you fork and change `partitions.csv`, you must USB-flash again — OTA
+won't pick up the new layout.
+
+**The vendored components are real source.** `firmware/components/`
+contains patched copies of [open-lcc/esphome-acaia-component][acaia]
+and [dala318/esphome-qmi8658][qmi]. They're not pulled from a registry;
+forks must keep these directories or replace with upstream + their own
+patches.
+
+[acaia]: https://github.com/open-lcc/esphome-acaia-component
+[qmi]: https://github.com/dala318/esphome-qmi8658
+
+**Advanced — recovery-friendly first-boot for forks.** ESPHome supports
+a fallback AP mode when primary WiFi fails (`wifi: { ap: { ssid: ..., password: ... } }`)
+and an Improv-over-Serial first-time provisioning flow. Neither is
+enabled in this firmware by default — the maintainer's deployment
+doesn't need them — but they're worth considering for any fork
+distributing flashed devices to non-technical users. See the
+[ESPHome WiFi docs](https://esphome.io/components/wifi.html#fallback-hotspot).
 
 ## Hardware assembly — ultrasonic sensor
 
