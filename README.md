@@ -17,17 +17,20 @@ and flow rate, publishing them to MQTT for live and historical graphing.
 
 | | |
 |---|---|
-| ![Tank dial](docs/screenshots/dial-idle.jpg) | ![Shot in progress](docs/screenshots/dial-extracting.jpg) |
-| Idle dial — tank percentage at a glance | Mid-shot — weight + elapsed + flow on the same face |
+| ![Shot in progress](docs/screenshots/dial-extracting.jpg) | ![Diagnostics page](docs/screenshots/dial-diagnostics.jpg) |
+| Mid-shot — weight + elapsed + flow on the same face | Diagnostics page — connectivity + sensor health |
 | ![Web UI tank panel](docs/screenshots/web-tank.png) | ![Web UI pump tuning](docs/screenshots/web-pump.png) |
-| Web UI — tank calibration + thresholds | Web UI — pump detection + sliders |
-| ![Diagnostics page](docs/screenshots/dial-diagnostics.jpg) | ![Dashboard chart](docs/screenshots/dashboard-shot.png) |
-| Diagnostics page — connectivity + sensor health | Companion dashboard — live shot curve |
+| Web UI — tank calibration + capture buttons | Web UI — pump detection + Calibrate Pump |
+
+Every shot lands on a companion dashboard for live + historical analysis:
+
+![Dashboard chart](docs/screenshots/dashboard-shot.png)
 
 <!-- All screenshot files live in docs/screenshots/. Drop new images
      in with these filenames and they'll show up here. JPEGs for
      phone-camera photos of the device, PNGs for browser screenshots
-     of the web UI / dashboard. -->
+     of the web UI / dashboard. The hero image at the top of this
+     README also serves as the "idle dial" view. -->
 
 ## What it does
 

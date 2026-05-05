@@ -5,9 +5,8 @@ top-level README automatically.
 
 | Filename | What | How to capture | Format |
 |----------|------|----------------|--------|
-| `hero.jpg` | Device mounted on or beside the espresso machine, dial showing tank %. The README's headline image. | Phone camera, slight angle, machine in frame for context. Daylight or warm kitchen light. | JPEG, ~1200 px wide |
-| `dial-idle.jpg` | LCD showing the tank dial in its idle state — water % + status icons + bean/grind subtitle if present | Phone camera, square-on to the round LCD, phone close enough to fill ~70% of frame | JPEG |
-| `dial-extracting.jpg` | LCD mid-shot — weight grams + elapsed seconds + flow rate on the same face. Pull a shot, snap during extraction. | Phone camera, same framing as `dial-idle.jpg` | JPEG |
+| `hero.jpg` | Device mounted on or beside the espresso machine, dial showing tank %. The README's headline image AND serves as the "idle dial" reference (no separate dial-idle screenshot needed). | Phone camera, slight angle, machine in frame for context. Daylight or warm kitchen light. | JPEG, ~1200 px wide |
+| `dial-extracting.jpg` | LCD mid-shot — weight grams + elapsed seconds + flow rate on the same face. Pull a shot, snap during extraction. | Phone camera, square-on to the round LCD, phone close enough to fill ~70% of frame | JPEG |
 | `dial-diagnostics.jpg` | LCD diagnostics page — text-only WiFi/MQTT/sensor health readout. Swipe left from the dial to reach it. | Phone camera | JPEG |
 | `web-tank.png` | Browser screenshot of the device web UI's **Tank** group — Tank Distance, Tank Percent Full, calibration entries, calibrate buttons | macOS: Cmd+Shift+4, region select. Crop to the Tank group panel. | PNG |
 | `web-pump.png` | Browser screenshot of the **Pump / Shot Detection** group — Pump Running indicator, Pump Threshold + Pump Engage Count sliders, Accel Magnitude live value | Cmd+Shift+4, region select | PNG |
