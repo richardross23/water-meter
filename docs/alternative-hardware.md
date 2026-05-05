@@ -1,48 +1,5 @@
 # Alternative hardware paths
 
-Two parts of the standard build have legitimate alternatives. Worth
-calling out for anyone forking with different parts in the box.
-
-## Bare RCWL-9610 instead of PiicoDev
-
-The [PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
-is the easy path — packaged module, SH1.0 connector, 3.3 V tolerance
-built in. **But its chip is mounted at 90° to the PCB**, which makes
-it impossible to orient if you're trying to point straight down at a
-water surface from a horizontal mounting plane (e.g. a tank lid).
-
-The maintainer's actual build uses the [bare 3.3 V Ultrasonic Distance
-Sensor from Core Electronics](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html)
-— same RCWL-9610 silicon, but mounted flat so the transducer points
-the right way. Costs ~30 minutes of bench work.
-
-### Steps
-
-1. **Bridge the IIC mode pads.** The bare module ships in HC-SR04
-   compatibility mode (TRIG / ECHO). The chip only speaks I²C once
-   you bridge the two solder-jumper pads on the underside that select
-   I²C mode. A tiny blob of solder across each pad does it.
-2. **Solder PiicoDev (or any I²C) cable wires to the pin header.**
-   - VCC → 3.3 V (pin 6 / 2nd red on the SH1.0 cable, see [`pinout.md`](pinout.md))
-   - GND → GND (pin 1 / 1st black)
-   - TRIG pin → SDA (pin 7 / brown — `${sda_pin}` substitution, default GPIO15)
-   - ECHO pin → SCL (pin 8 / orange — `${scl_pin}` substitution, default GPIO16)
-3. **Heat-shrink + strain-relief.** The bare module has no enclosure
-   so the soldered joints are mechanically fragile. A bit of heat-shrink
-   + hot glue on the back goes a long way.
-4. **Verify on the bus.** Same as the PiicoDev path — flash, watch the
-   I²C scan output for `Found i2c device at address 0x57`.
-
-> ⚠️ **TBD: bare-module pin order.** The exact silkscreen labels on
-> the bare module's 4-pin header (V / G / T / E vs. V / G / E / T or
-> similar) vary between batches. The maintainer's notes don't specify
-> the silkscreen order on theirs. Verify with a multimeter before
-> soldering — VCC and GND will read 0 Ω to the relevant chip pads
-> when in continuity mode. PRs welcome with definitive labelling.
-
-If you have specific pin labels on YOUR board, please open a PR
-updating this file with a photo.
-
 ## Pump detection without an external accelerometer
 
 The full coffee-tank build uses an external [LIS3DH](https://core-electronics.com.au/piicodev-3-axis-accelerometer-lis3dh.html)

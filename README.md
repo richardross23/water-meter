@@ -70,8 +70,15 @@ and flow rate, publishing them to MQTT for live and historical graphing.
 | Item | Why |
 |---|---|
 | ESP32-S3R2 board with round 1.28" GC9A01A LCD + CST816 touch + QMI8658 IMU (e.g. [Waveshare ESP32-S3-Touch-LCD-1.28-B](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28-B)) | The dial, the touch surface, the wake-on-motion sensor. The YAML targets generic `esp32-s3-devkitc-1` so any S3R2 board with the same peripherals should flash. |
-| RCWL-9610 ultrasonic distance sensor — [bare 3.3 V module](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html) (recommended) or [PiicoDev variant](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html) | 30 mm – 4 m range; reads water surface through the tank lid. Replaced an earlier VL53L1X laser — see [`CHANGELOG.md`](CHANGELOG.md). The bare module needs solder-bridging the I²C-mode pads and hand-wiring to the SH1.0 cable; the PiicoDev variant skips that work BUT mounts its sensor head at 90° to the PCB so it can't be aimed downward from a flat lid. The maintainer's build uses the bare module — see [`docs/alternative-hardware.md`](docs/alternative-hardware.md) for the wiring procedure. |
+| [3.3 V Ultrasonic Distance Sensor (bare RCWL-9610)](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html) | 30 mm – 4 m range; reads water surface through the tank lid. Replaced an earlier VL53L1X laser — see [`CHANGELOG.md`](CHANGELOG.md). Ships in HC-SR04 mode; you bridge the I²C-mode pads with solder and hand-wire the SH1.0 cable to the header. Procedure in [`docs/pinout.md`](docs/pinout.md). |
 | [PiicoDev Motion Sensor LIS3DH](https://core-electronics.com.au/piicodev-3-axis-accelerometer-lis3dh.html) *(optional, for pump detection)* | External accelerometer mounted near the machine's pump. Hardware-filtered to pump-vibration frequencies so the firmware sees clean pump-on/pump-off events without any signal processing on its hot path. **Alternative:** the on-board QMI8658 IMU could substitute if the device itself is mounted on the machine (magnetically, 3D-printed bracket, etc.) — see [`docs/alternative-hardware.md`](docs/alternative-hardware.md). Not yet implemented; PR welcome. |
+
+> **A note on the PiicoDev RCWL-9610 variant.** Core Electronics also
+> sells a [PiicoDev-branded version](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
+> of the same chip. It saves the soldering work but mounts its
+> transducer at 90° to the PCB, which makes it impossible to aim
+> downward at a water surface from a flat tank lid. **Don't buy that
+> one for this project.** The bare module is the right shape.
 | Acaia Lunar 2021 *(optional)* | BLE scale; enables shot tracking |
 | 12-pin SH1.0 cable + PiicoDev daisy-chain cables | Joins the external sensors to the board's external I²C bus |
 | USB-C power supply | 5 V / 1 A is plenty |
@@ -201,36 +208,27 @@ different ultrasonic chip.
 
 ### 1. Source the sensor
 
-Two options on the same RCWL-9610 silicon:
-
-- [Bare 3.3 V Ultrasonic Distance Sensor](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html)
-  — needs the I²C-mode solder pads bridged + hand-wiring to your I²C
-  cable, but the transducer points the right way for downward
-  mounting. **Maintainer's actual build uses this.** See
-  [`docs/alternative-hardware.md`](docs/alternative-hardware.md) for
-  the wiring procedure.
-- [PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
-  — packaged RCWL-9610 with SH1.0 connector and 3.3 V regulation
-  built in, no soldering. **But** the transducer is mounted at 90° to
-  the PCB, which makes downward-facing installations impossible without
-  an awkward right-angle bracket.
+[3.3 V Ultrasonic Distance Sensor](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html)
+from Core Electronics — bare RCWL-9610 module that mounts flat,
+which is what you need to aim the transducer down at a water surface.
+Avoid the PiicoDev-branded variant (see Hardware section above for
+why).
 
 > **Buy at least one spare.** SH1.0 cables are easy to break and the
 > chip itself is cheap. I keep two on the bench.
 
-### 2. Wire to bus_external
+### 2. Bridge the I²C-mode pads + wire to bus_external
 
-The Waveshare board exposes I²C on the **P2 GPIO_OUT** 12-pin SH1.0
-header. Default substitutions in `tank_ultrasonic.yaml` use
-**SDA = GPIO15** and **SCL = GPIO16**. Power the sensor from the **3V3**
-pin (NOT 5 V VSYS — both red wires on the cable look identical at first
-glance and one will fry the chip).
+The bare module ships in HC-SR04 (TRIG/ECHO) mode. Bridge the two
+I²C-mode solder pads on the underside, then hand-wire the SH1.0 cable
+to the four-pin header. Full procedure with wire-colour map, the
+"two reds are not interchangeable" warning, and the chip-side
+pad-locations is in [`docs/pinout.md`](docs/pinout.md). **Read it
+before you crimp anything.**
 
-Full wire-colour map and "the two reds are not interchangeable"
-explanation in [`docs/pinout.md`](docs/pinout.md). Read it before you
-crimp anything.
-
-For other ESP32 boards, override the pins in your top-level YAML:
+Default I²C pins on the Waveshare board are SDA = GPIO15, SCL = GPIO16.
+For other ESP32 boards, override the substitutions in your top-level
+YAML:
 
 ```yaml
 substitutions:
@@ -310,8 +308,8 @@ all-NaN-flips-to-FULL) in [`docs/calibration.md`](docs/calibration.md).
 | | |
 |---|---|
 | [`docs/calibration.md`](docs/calibration.md) | Tank calibration procedure (sensor distance → water %) |
-| [`docs/pinout.md`](docs/pinout.md) | Cable wiring + GPIO assignments |
-| [`docs/alternative-hardware.md`](docs/alternative-hardware.md) | Bare RCWL-9610 wiring + on-board QMI8658 alternative for pump detection |
+| [`docs/pinout.md`](docs/pinout.md) | Cable wiring + GPIO assignments + RCWL-9610 sensor build (pad-bridging + soldering) |
+| [`docs/alternative-hardware.md`](docs/alternative-hardware.md) | Using the on-board QMI8658 instead of an external LIS3DH for pump detection (3D-printed mount option) |
 | [`docs/home-assistant.md`](docs/home-assistant.md) | Native ESPHome → HA integration + push-notification automation |
 | [`docs/mqtt-architecture.md`](docs/mqtt-architecture.md) | MQTT topic schema + receiver / dashboard design |
 | [`CHANGELOG.md`](CHANGELOG.md) | Per-build change log |
