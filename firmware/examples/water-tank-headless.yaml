@@ -49,6 +49,7 @@ esp32:
 
 packages:
   core: !include ../packages/core.yaml
+  mqtt: !include ../packages/mqtt.yaml      # drop this for offline-only builds
   tank: !include ../packages/tank_ultrasonic.yaml
   # NOTE: the theme package is not included here. theme.yaml
   # references web_overrides.css/.js by filename, which ESPHome

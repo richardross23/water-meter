@@ -12,18 +12,33 @@ closest one and adjust the `packages:` list.
 
 | Package | What it provides | Hardware required | Depends on |
 |---------|------------------|-------------------|------------|
-| `core.yaml` | WiFi, native API, OTA, logger, mDNS, SNTP, base MQTT, web_server v3 base | Any ESP32 | — |
-| `theme.yaml` | "Italian Dark Roast Cabinetry" theme + dashboard sorting groups | — (web UI only) | `core` |
-| `tank_ultrasonic.yaml` | RCWL-9610 water level sensor with two-point calibration, MQTT publish, web UI calibration buttons | RCWL-9610 on I²C bus_external | `core` |
+| `core.yaml` | WiFi, native API, OTA, logger, mDNS, SNTP, web_server v3 base, sorting_groups | Any ESP32 | — |
+| `mqtt.yaml` | MQTT broker connection, birth/will state messages | — | `core` (drop the include for fully-offline builds) |
+| `theme.yaml` | "Italian Dark Roast Cabinetry" theme | — (web UI only) | `core` |
+| `tank_ultrasonic.yaml` | RCWL-9610 water level + two-point calibration + 1 Hz MQTT publish | RCWL-9610 on I²C bus_external | `core` (mqtt optional — publishes guard internally) |
 | `motion_wake.yaml` | QMI8658 IMU in Wake-on-Motion mode → bumps `last_motion_ms` to wake the display | QMI8658 on I²C bus_internal at 0x6B (Waveshare round-LCD board's on-PCB sensor) | `core`, soft dep on display package providing `last_motion_ms` |
-| `_full.yaml` | **Temporary** holding area for the un-carved remainder: display LVGL screens, pump detection, Acaia BLE, shot detection, raw archive. Will eventually split into `display_round.yaml` + `pump_detection.yaml` + `acaia.yaml` + `shot_detection.yaml` + `pump_persistence.yaml` + `espresso_ui.yaml`. | Waveshare ESP32-S3-Touch-LCD-1.28-B + LIS3DH + Acaia Lunar (the maintainer's daily setup) | `core`, `tank_ultrasonic`, `motion_wake` |
+| `_full.yaml` | **Temporary** holding area for the un-carved remainder: display LVGL screens, pump detection, Acaia BLE, shot detection, raw archive. Will eventually split into `display_round.yaml` + `pump_detection.yaml` + `acaia.yaml` + `shot_detection.yaml` + `pump_persistence.yaml` + `espresso_ui.yaml`. | Waveshare ESP32-S3-Touch-LCD-1.28-B + LIS3DH + Acaia Lunar (the maintainer's daily setup) | `core`, `mqtt`, `tank_ultrasonic`, `motion_wake` |
+
+## Build modes
+
+The four common combinations and where each one stands today:
+
+| Mode | What | Packages | Status |
+|------|------|----------|--------|
+| **1. Tank only (headless)** | RCWL → MQTT/HTTP, no display | `core` + `mqtt` + `tank` | ✅ shipping as `examples/water-tank-headless.yaml` |
+| **2. Tank + Acaia (offline)** | RCWL + scale, fully local, no broker | `core` + `tank` + (acaia) | ⏳ deferred — needs `acaia.yaml` carved out of `_full.yaml`, with mqtt-publish guards added so it compiles without `mqtt.yaml` |
+| **3. Tank + Acaia + MQTT** | RCWL + scale + remote dashboard | `core` + `mqtt` + `tank` + (acaia) | ⏳ deferred — needs `acaia.yaml` carved out of `_full.yaml` |
+| **4. Tank + Acaia + accel + MQTT** | All sensors, full pump/shot detection (with or without LCD) | `core` + `mqtt` + `tank` + (acaia) + (pump_detection) + (shot_detection) [+ display, espresso_ui, persistence] | ⏳ deferred — needs all of `acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml` carved |
+| **Maintainer build** | All of the above + LCD + raw archive | everything in `_full.yaml` | ✅ shipping as `coffee-tank.yaml` |
+
+The deferred carves (`acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml`) are blocked by a single architectural knot: the Acaia weight handler is one inseparable lambda chain that touches shot_state, peak_weight_g, the events ring, the weight ring, `mqtt_client`, and several other globals across what *should* be 5+ packages. Cleanly splitting it requires either a focused multi-hour session OR a different abstraction (event-bus / observer pattern between packages). Tracked as the open work below.
 
 ## Examples
 
 | Example | Combines | Audience |
 |---------|----------|----------|
-| `firmware/coffee-tank.yaml` | `core` + `theme` + `tank_ultrasonic` + `motion_wake` + `_full` | Maintainer's full espresso build (Synchronika + Acaia + round LCD) |
-| `firmware/examples/water-tank-headless.yaml` | `core` + `tank_ultrasonic` + `theme` | Anyone wanting just water-level monitoring on any ESP32 with an RCWL-9610 |
+| `firmware/coffee-tank.yaml` | `core` + `mqtt` + `theme` + `tank_ultrasonic` + `motion_wake` + `_full` | Maintainer's full espresso build (mode "all of the above") |
+| `firmware/examples/water-tank-headless.yaml` | `core` + `mqtt` + `tank_ultrasonic` | Mode 1 — anyone wanting just water-level monitoring on any ESP32 with an RCWL-9610 |
 
 ## Package merge mechanics
 

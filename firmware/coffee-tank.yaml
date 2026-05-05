@@ -14,6 +14,7 @@
 # specific package.
 packages:
   core:        !include packages/core.yaml
+  mqtt:        !include packages/mqtt.yaml
   theme:       !include packages/theme.yaml
   tank:        !include packages/tank_ultrasonic.yaml
   motion_wake: !include packages/motion_wake.yaml

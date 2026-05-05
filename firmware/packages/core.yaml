@@ -44,30 +44,10 @@ time:
   - platform: sntp
     id: sntp_time
 
-# MQTT — base config. Feature packages contribute additional on_connect
-# actions (e.g. pump_persistence adds the replay-on-reconnect lambda).
-# ESPHome merges on_connect lists across packages, preserving order
-# of declaration.
-#
-# No topic_prefix: we publish only the topics we actually use, and only
-# at controlled rates. ESPHome's default behaviour with a topic_prefix
-# is to auto-publish every sensor's state on every change, which under
-# WiFi/broker stalls produces multi-second main-loop blocks that drop
-# BLE callbacks. Explicit beats implicit.
-mqtt:
-  id: mqtt_client
-  broker: !secret mqtt_broker
-  port: 1883
-  client_id: ${devicename}
-  discovery: false               # HA uses the native API, not MQTT discovery
-  birth_message:
-    topic: coffee/device/state
-    payload: online
-    retain: true
-  will_message:
-    topic: coffee/device/state
-    payload: offline
-    retain: true
+# MQTT lives in packages/mqtt.yaml. Optional — drop it for a fully
+# offline build (no broker, BLE/HTTP only). Feature packages that
+# publish to MQTT (tank_ultrasonic, acaia, pump_persistence) guard
+# their publishes so they no-op cleanly if mqtt.yaml isn't included.
 
 # Web server v3 — base. Feature packages may add css_include /
 # js_include (theme.yaml) and per-entity web_server: { sorting_group_id }

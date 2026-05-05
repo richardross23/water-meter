@@ -1,0 +1,36 @@
+# mqtt.yaml — MQTT broker connection.
+# ─────────────────────────────────────────────────────────────────────
+# Optional. Drop this from your packages list to build a fully offline
+# device (BLE-only, web UI on the LAN, no remote dashboard).
+#
+# Feature packages contribute additional on_connect actions:
+#   • tank_ultrasonic.yaml — coffee/water/pct publish + 1 Hz republish
+#   • pump_persistence.yaml — replay-on-reconnect of unacked shots,
+#     subscribe to coffee/shot/ack/+
+# ESPHome merges on_connect lists across packages.
+#
+# No topic_prefix: we publish only the topics we actually use, and only
+# at controlled rates. ESPHome's default behaviour with a topic_prefix
+# is to auto-publish every sensor's state on every change, which under
+# WiFi/broker stalls produces multi-second main-loop blocks that drop
+# BLE callbacks. Explicit beats implicit.
+#
+# Substitutions consumed:
+#   devicename — used as MQTT client_id (defaults set in core.yaml)
+# Secrets consumed:
+#   mqtt_broker — broker hostname/IP
+
+mqtt:
+  id: mqtt_client
+  broker: !secret mqtt_broker
+  port: 1883
+  client_id: ${devicename}
+  discovery: false               # HA uses the native API, not MQTT discovery
+  birth_message:
+    topic: coffee/device/state
+    payload: online
+    retain: true
+  will_message:
+    topic: coffee/device/state
+    payload: offline
+    retain: true
