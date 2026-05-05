@@ -70,8 +70,8 @@ and flow rate, publishing them to MQTT for live and historical graphing.
 | Item | Why |
 |---|---|
 | ESP32-S3R2 board with round 1.28" GC9A01A LCD + CST816 touch + QMI8658 IMU (e.g. [Waveshare ESP32-S3-Touch-LCD-1.28-B](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28-B)) | The dial, the touch surface, the wake-on-motion sensor. The YAML targets generic `esp32-s3-devkitc-1` so any S3R2 board with the same peripherals should flash. |
-| [PiicoDev Ultrasonic Rangefinder RCWL-9610](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html) | 30 mm – 4 m range; reads water surface through the tank lid. Replaced an earlier VL53L1X laser — see [`CHANGELOG.md`](CHANGELOG.md). |
-| [PiicoDev Motion Sensor LIS3DH](https://core-electronics.com.au/piicodev-3-axis-accelerometer-lis3dh.html) | External accelerometer mounted near the machine's pump. Hardware-filtered to pump-vibration frequencies so the firmware sees clean pump-on/pump-off events without any signal processing on its hot path. |
+| RCWL-9610 ultrasonic distance sensor — [bare 3.3 V module](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html) (recommended) or [PiicoDev variant](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html) | 30 mm – 4 m range; reads water surface through the tank lid. Replaced an earlier VL53L1X laser — see [`CHANGELOG.md`](CHANGELOG.md). The bare module needs solder-bridging the I²C-mode pads and hand-wiring to the SH1.0 cable; the PiicoDev variant skips that work BUT mounts its sensor head at 90° to the PCB so it can't be aimed downward from a flat lid. The maintainer's build uses the bare module — see [`docs/alternative-hardware.md`](docs/alternative-hardware.md) for the wiring procedure. |
+| [PiicoDev Motion Sensor LIS3DH](https://core-electronics.com.au/piicodev-3-axis-accelerometer-lis3dh.html) *(optional, for pump detection)* | External accelerometer mounted near the machine's pump. Hardware-filtered to pump-vibration frequencies so the firmware sees clean pump-on/pump-off events without any signal processing on its hot path. **Alternative:** the on-board QMI8658 IMU could substitute if the device itself is mounted on the machine (magnetically, 3D-printed bracket, etc.) — see [`docs/alternative-hardware.md`](docs/alternative-hardware.md). Not yet implemented; PR welcome. |
 | Acaia Lunar 2021 *(optional)* | BLE scale; enables shot tracking |
 | 12-pin SH1.0 cable + PiicoDev daisy-chain cables | Joins the external sensors to the board's external I²C bus |
 | USB-C power supply | 5 V / 1 A is plenty |
@@ -201,10 +201,19 @@ different ultrasonic chip.
 
 ### 1. Source the sensor
 
-[PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
-is the easy path — it's a packaged RCWL-9610 with a SH1.0 connector and
-3.3 V tolerance built in. Bare RCWL-9610 modules also work but you'll
-need to wire VCC / GND / SDA / SCL yourself and confirm 3.3 V logic.
+Two options on the same RCWL-9610 silicon:
+
+- [Bare 3.3 V Ultrasonic Distance Sensor](https://core-electronics.com.au/33v-ultrasonic-distance-sensor.html)
+  — needs the I²C-mode solder pads bridged + hand-wiring to your I²C
+  cable, but the transducer points the right way for downward
+  mounting. **Maintainer's actual build uses this.** See
+  [`docs/alternative-hardware.md`](docs/alternative-hardware.md) for
+  the wiring procedure.
+- [PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
+  — packaged RCWL-9610 with SH1.0 connector and 3.3 V regulation
+  built in, no soldering. **But** the transducer is mounted at 90° to
+  the PCB, which makes downward-facing installations impossible without
+  an awkward right-angle bracket.
 
 > **Buy at least one spare.** SH1.0 cables are easy to break and the
 > chip itself is cheap. I keep two on the bench.
@@ -302,6 +311,7 @@ all-NaN-flips-to-FULL) in [`docs/calibration.md`](docs/calibration.md).
 |---|---|
 | [`docs/calibration.md`](docs/calibration.md) | Tank calibration procedure (sensor distance → water %) |
 | [`docs/pinout.md`](docs/pinout.md) | Cable wiring + GPIO assignments |
+| [`docs/alternative-hardware.md`](docs/alternative-hardware.md) | Bare RCWL-9610 wiring + on-board QMI8658 alternative for pump detection |
 | [`docs/home-assistant.md`](docs/home-assistant.md) | Native ESPHome → HA integration + push-notification automation |
 | [`docs/mqtt-architecture.md`](docs/mqtt-architecture.md) | MQTT topic schema + receiver / dashboard design |
 | [`CHANGELOG.md`](CHANGELOG.md) | Per-build change log |

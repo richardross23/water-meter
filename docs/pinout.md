@@ -1,5 +1,11 @@
 # SH1.0 12-pin cable pinout
 
+> Wiring an RCWL-9610 from its bare-module form (TRIG/ECHO pin header
+> with I²C-mode solder pads) instead of a PiicoDev-packaged variant?
+> See [`alternative-hardware.md`](alternative-hardware.md) for the
+> bridge-pads-and-solder procedure.
+
+
 Connector: header **P2** on the Waveshare ESP32-S3-Touch-LCD-1.28-B (labelled `GPIO_OUT` in the schematic). Pin assignments are derived from the official Waveshare schematic at <https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28/ESP32-S3-Touch-LCD-1.28-Sch.pdf>.
 
 ## Pin map (PCB-side, fixed across batches)
