@@ -23,3 +23,6 @@ __pycache__/
 
 # Claude Code session state
 .claude/
+
+# Per-user secrets symlink for example builds
+firmware/examples/secrets.yaml

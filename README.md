@@ -61,6 +61,22 @@ board (per the schematic), enabling Wake-on-Motion mode — the IMU
 watches itself in silicon at low power and only fires the GPIO on motion
 above 50 mg. Zero I²C polling during steady-state.
 
+## Pick the build that matches your hardware
+
+The firmware is composed from modular packages in `firmware/packages/`,
+and `firmware/examples/` has top-level YAMLs for common hardware
+combinations. Each example tells you exactly which sensors it expects.
+
+| Example | What it does | Hardware |
+|---------|--------------|----------|
+| `firmware/coffee-tank.yaml` | Full espresso telemetry (default) — tank %, pump detection, shot tracking, raw archive, espresso UI on round LCD | Waveshare ESP32-S3-Touch-LCD-1.28-B + RCWL-9610 + LIS3DH + Acaia Lunar |
+| `firmware/examples/water-tank-headless.yaml` | Just water-level monitor over MQTT/HTTP. ~750 KB smaller binary, no display, no BLE. | Any ESP32 + RCWL-9610 |
+
+See [`firmware/packages/README.md`](firmware/packages/README.md) for
+the full list of packages and what each contributes. Make your own
+example YAML by copying the closest one and adjusting the `packages:`
+list.
+
 ## Quick start
 
 ```sh
@@ -71,18 +87,20 @@ cd water-meter
 cp firmware/secrets.yaml.example firmware/secrets.yaml
 $EDITOR firmware/secrets.yaml   # WiFi creds + Mosquitto broker IP
 
-# 2. Set your Acaia's MAC address in firmware/coffee-tank.yaml
-#    (substitution `acaia_mac` near the top — find it via the device
-#    logs once your Lunar is on)
+# 2. (Coffee-tank build only) set your Acaia's MAC address in
+#    firmware/coffee-tank.yaml — substitution `acaia_mac` near the
+#    top, find it via device logs once your Lunar is on.
 
 # 3. Install ESPHome (one of):
 brew install esphome
 # or
 pipx install esphome
 
-# 4. Flash (USB the first time so the bootloader + custom partition
-#    table land. Subsequent updates go OTA.)
+# 4. Flash. Coffee-tank wants USB the first time (bootloader + custom
+#    partition table). Water-tank-headless can OTA from any board:
 esphome run firmware/coffee-tank.yaml --device /dev/cu.usbmodem<XXX>
+# or
+esphome run firmware/examples/water-tank-headless.yaml
 
 # 5. Reach the web UI by the device's IP. mDNS is disabled to save
 #    flash; check your DHCP server or set a router-side reservation.

@@ -1,0 +1,58 @@
+# motion_wake.yaml — QMI8658 IMU in Wake-on-Motion mode.
+# ─────────────────────────────────────────────────────────────────────
+# Hardware: QMI8658 6-axis IMU on internal I²C bus_internal at 0x6B.
+# This is the on-PCB sensor on the Waveshare round-LCD board. The
+# chip self-monitors accel in silicon and raises INT1 (wired to ESP
+# GPIO4) on motion above threshold — zero I²C traffic during steady
+# state, which keeps the bus free for the touchscreen.
+#
+# Used to wake the display from idle without requiring a touch.
+# Useful on a round-LCD build where the screen sleeps after a few
+# minutes; tap the case to wake.
+#
+# Depends on display_round.yaml for bus_internal i2c bus, last_motion_ms
+# global, and the GPIO4 pin assignment.
+#
+# What it provides:
+#   • QMI Motion binary_sensor — fires on every motion edge, bumps
+#     last_motion_ms to keep the display awake.
+#
+# Substitutions consumed: none.
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [qmi8658]
+
+sensor:
+  # 6-axis IMU in Wake-on-Motion mode. update_interval: never means
+  # we never poll — the chip raises an interrupt instead.
+  - platform: qmi8658
+    i2c_id: bus_internal
+    address: 0x6B
+    update_interval: never
+    acceleration_range: 4G
+    wom:
+      threshold: 50          # milligees; ~light-tap sensitivity
+      blanking_time: 0x20    # samples to debounce after firing
+      interrupt_pin: 1       # chip's INT1 = ESP GPIO4
+      initial_high: true
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+    name: "QMI Motion"
+    id: qmi8658_motion
+    web_server:
+      sorting_group_id: sg_diag
+      sorting_weight: 10
+    on_state:
+      - lambda: |-
+          // Either edge counts — bump the idle timer to wake the display.
+          id(last_motion_ms) = millis();
+          ESP_LOGI("motion", "WoM edge (state=%d)", x);

@@ -13,7 +13,8 @@
 # carve, this file will list one fewer "_full" entry and one more
 # specific package.
 packages:
-  core: !include packages/core.yaml
-  theme: !include packages/theme.yaml
-  tank: !include packages/tank_ultrasonic.yaml
-  full: !include packages/_full.yaml
+  core:        !include packages/core.yaml
+  theme:       !include packages/theme.yaml
+  tank:        !include packages/tank_ultrasonic.yaml
+  motion_wake: !include packages/motion_wake.yaml
+  full:        !include packages/_full.yaml

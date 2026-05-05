@@ -23,19 +23,7 @@
 web_server:
   css_include: web_overrides.css
   js_include: web_overrides.js
-  sorting_groups:
-    - id: sg_tank
-      name: "Tank"
-      sorting_weight: 10
-    - id: sg_pump
-      name: "Pump / Shot Detection"
-      sorting_weight: 20
-    - id: sg_scale
-      name: "Scale"
-      sorting_weight: 30
-    - id: sg_display
-      name: "Display"
-      sorting_weight: 40
-    - id: sg_diag
-      name: "Diagnostics"
-      sorting_weight: 50
+  # NOTE: sorting_groups moved to core.yaml — they're structural,
+  # not decorative, and entities everywhere reference sg_tank /
+  # sg_pump / etc by id even in builds that don't include this
+  # theme package.

@@ -1,0 +1,61 @@
+# water-tank-headless.yaml — minimal water-level monitor.
+# ─────────────────────────────────────────────────────────────────────
+# A headless ESP32 + RCWL-9610 ultrasonic sensor reporting tank %
+# over MQTT and a small HTTP web UI. NO display, NO espresso plumbing.
+#
+# Hardware required:
+#   • Any ESP32 board (default below: esp32-s3-devkitc-1)
+#   • RCWL-9610 ultrasonic distance sensor on I²C
+#       SDA → GPIO15  (override sda_pin substitution if different)
+#       SCL → GPIO16  (override scl_pin substitution if different)
+#       VCC → 3.3 V
+#       GND → GND
+#
+# Setup:
+#   1. Copy secrets.yaml.example to secrets.yaml in the same directory
+#      and fill in wifi_ssid, wifi_password, mqtt_broker.
+#   2. esphome run firmware/examples/water-tank-headless.yaml
+#   3. Calibrate via the web UI at http://<device-ip>/:
+#      - empty the tank, press "Calibrate Tank: Empty"
+#      - mark the physical mid-depth, fill to that mark, press
+#        "Calibrate Tank: 50%"
+#
+# What you get:
+#   • coffee/water/pct MQTT topic — current % (retained, 1 Hz)
+#   • coffee/device/state — online/offline (retained)
+#   • Tank Distance + Tank Percent Full sensors via the native API
+#     (visible in Home Assistant if discovery is added)
+#   • Web UI with calibration entities + threshold sliders
+
+substitutions:
+  devicename: water-tank
+  friendname: Water Tank
+  # I²C pinout — override here for boards with different defaults.
+  sda_pin: GPIO15
+  scl_pin: GPIO16
+  # Initial calibration anchors. The web UI capture buttons override
+  # these at runtime — these are just first-boot defaults.
+  tank_d_empty: "184.0f"
+  tank_d_brim: "6.0f"
+
+esphome:
+  name: $devicename
+  friendly_name: $friendname
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+packages:
+  core: !include ../packages/core.yaml
+  tank: !include ../packages/tank_ultrasonic.yaml
+  # NOTE: the theme package is not included here. theme.yaml
+  # references web_overrides.css/.js by filename, which ESPHome
+  # resolves relative to the TOP-LEVEL yaml file's directory. Since
+  # this example lives in firmware/examples/, it would need its own
+  # copy of those assets. The vanilla ESPHome bundle UI is fine for
+  # a headless water-tank build; if you want the espresso theme, run
+  # firmware/coffee-tank.yaml instead, or copy web_overrides.css and
+  # web_overrides.js into firmware/examples/ and add:
+  #   theme: !include ../packages/theme.yaml

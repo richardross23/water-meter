@@ -71,10 +71,31 @@ mqtt:
 
 # Web server v3 — base. Feature packages may add css_include /
 # js_include (theme.yaml) and per-entity web_server: { sorting_group_id }
-# references.
+# references — those reference the sorting_groups defined here.
+#
+# sorting_groups are declared here (not in theme.yaml) because they're
+# structural, not decorative — many feature packages reference these
+# group IDs from their entities even in builds that skip the theme
+# package.
 web_server:
   port: 80
   version: 3
+  sorting_groups:
+    - id: sg_tank
+      name: "Tank"
+      sorting_weight: 10
+    - id: sg_pump
+      name: "Pump / Shot Detection"
+      sorting_weight: 20
+    - id: sg_scale
+      name: "Scale"
+      sorting_weight: 30
+    - id: sg_display
+      name: "Display"
+      sorting_weight: 40
+    - id: sg_diag
+      name: "Diagnostics"
+      sorting_weight: 50
 
 wifi:
   ssid: !secret wifi_ssid

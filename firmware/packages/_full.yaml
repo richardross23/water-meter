@@ -793,22 +793,7 @@ light:
 # the configured threshold. Idles high, drops on motion, returns high
 # after the blanking window.
 binary_sensor:
-  - platform: gpio
-    pin:
-      number: GPIO4
-      mode:
-        input: true
-        pullup: true
-    name: "QMI Motion"
-    id: qmi8658_motion
-    web_server:
-      sorting_group_id: sg_diag
-      sorting_weight: 10
-    on_state:
-      - lambda: |-
-          // Either edge counts — bump the idle timer to wake the display.
-          id(last_motion_ms) = millis();
-          ESP_LOGI("motion", "WoM edge (state=%d)", x);
+  # QMI Motion lives in packages/motion_wake.yaml.
 
   # Pump-running flag, mirrored from the global so it shows in web UI /
   # diagnostics page. Driven by the LIS3DH detection lambda below.
@@ -2135,7 +2120,8 @@ external_components:
   - source:
       type: local
       path: components
-    components: [qmi8658, acaia]
+    # qmi8658 component declared in packages/motion_wake.yaml.
+    components: [acaia]
 
 # Reset reason exposed in the web UI / MQTT — saves scraping serial logs.
 text_sensor:
@@ -2164,19 +2150,7 @@ text_sensor:
       }
 
 sensor:
-  # 6-axis IMU in Wake-on-Motion mode. Chip self-monitors accel in silicon;
-  # raises INT1 (→ GPIO4) on motion above threshold. Zero I²C traffic
-  # during steady-state. The qmi8658_motion binary_sensor reads the line.
-  - platform: qmi8658
-    i2c_id: bus_internal
-    address: 0x6B
-    update_interval: never
-    acceleration_range: 4G
-    wom:
-      threshold: 50          # milligees; ~light-tap sensitivity
-      blanking_time: 0x20    # samples to debounce after firing
-      interrupt_pin: 1       # chip's INT1 = ESP GPIO4
-      initial_high: true
+  # qmi8658 platform sensor lives in packages/motion_wake.yaml.
 
   # LIS3DH HPF'd accel magnitude. Publishes at 1 Hz so the web UI shows
   # a stable readable number rather than a 50 Hz blur. Useful for
