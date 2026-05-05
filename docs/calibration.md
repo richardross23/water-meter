@@ -2,18 +2,31 @@
 
 The dial maps **RCWL-9610 ultrasonic distance** (mm, sensor-to-water-surface) to a **water-level percent (0–100 %)** and a categorical **FULL** state. Two-point linear: the chip is acoustically well-behaved against a calm water surface, so a simple slope from empty to full holds.
 
-## Default calibration
+## TL;DR — runtime calibration via the web UI
 
-Two anchors, measured with the sensor centred on the lid of a Synchronika tank:
+For a **first-time setup or sensor re-mounting**:
+
+1. Empty the tank to your "0 %" mark (the level at which the machine will refuse to pull a shot — typically the refill cutout pickup tube).
+2. In the device web UI (the **Tank** group), press **Calibrate Tank: Empty**. The current smoothed sensor reading is captured into `Tank Cal — Empty (mm)`.
+3. Mark the tank's **physical mid-depth** between brim and your empty mark. A strip of tape works. Fill to that mark.
+4. Press **Calibrate Tank: 50%**. Reading captured.
+5. Done. Calibration persists across reboots (`restore_value: true`).
+
+If you only have time for one anchor, do step 1 — running out of water mid-shot is the failure case worth detecting. The 50 % anchor pins the slope; without it the dial uses the YAML-substitution defaults to extrapolate.
+
+## Default anchors (first-boot)
+
+Initial values shipped with `firmware/coffee-tank.yaml` are the maintainer's Synchronika baseline:
 
 | Sensor distance | Dial % | Physical water level |
 |----------------:|-------:|----------------------|
 | 184 mm | **0 %** | refill cutout (−20 cm below brim) |
+| 95 mm  | **50 %** | mid-depth |
 | 6 mm   | **100 %** | physical brim (linear extrapolation) |
 
-The dial extrapolates linearly between these. The chip's usable range bottoms out around 30 mm; below that, the read state machine returns `NaN` and the dial flips to FULL via the all-NaN trust gate (see below).
+Linear extrapolation between the anchors. The chip's usable range bottoms out around 30 mm; below that, the read state machine returns `NaN` and the dial flips to FULL via the all-NaN trust gate (see below).
 
-The constants are exposed as YAML substitutions at the top of `firmware/coffee-tank.yaml` (`tank_d_empty`, `tank_d_brim`). Recalibration requires a one-line edit + reflash; no lambda surgery.
+The first-boot defaults live as YAML substitutions (`tank_d_empty`, `tank_d_brim`) at the top of `firmware/coffee-tank.yaml`. They're used as fallback when the runtime number entities are NaN (uninitialised, or set to invalid order). After your first calibrate-button press, the runtime values take over; the substitutions become irrelevant.
 
 ## How readings are filtered
 
@@ -46,9 +59,20 @@ Thresholds are exposed as `number:` entities via the ESPHome web server at the d
 
 ## Re-calibration
 
-If you move the sensor (e.g. install a different mount), the anchors will shift. Procedure:
+If you move the sensor or reseat its mount, the anchors will shift. Use the runtime capture buttons (TL;DR section above) — no YAML edit, no reflash needed. The new values persist across reboots via `restore_value: true` on the `tank_cal_d_empty_mm` and `tank_cal_d_50_mm` number entities.
 
-1. Drain tank to refill cutout; sample raw `Tank Distance (mm)` for ~10 s → new value for `tank_d_empty`
-2. Fill to brim; sample raw → new value for `tank_d_brim` (or extrapolate from the slope of two known points if the sensor is in dead zone at brim)
-3. Update the two substitutions at the top of `firmware/coffee-tank.yaml` and reflash
-4. Tune `Full Display Threshold (%)` in the web UI
+### Manual / typed calibration
+
+If you'd rather measure once with a ruler and type the values directly (e.g. for a build with a non-standard mounting), edit the **Tank Cal — Empty (mm)** and **Tank Cal — 50% (mm)** number entities in the web UI. They're plain mm values; no scaling, no offset.
+
+### YAML-only calibration (advanced)
+
+For someone forking the firmware and wanting different first-boot defaults, edit the substitutions at the top of `firmware/coffee-tank.yaml`:
+
+```yaml
+substitutions:
+  tank_d_empty: "184.0f"   # mm at 0 %
+  tank_d_brim:    "6.0f"   # mm at 100 % (linear extrapolation only)
+```
+
+These only kick in when the runtime number entities are NaN — i.e. very-first-boot before any web-UI interaction. Once a user presses **Calibrate Tank: Empty** even once, the substitutions become inert.

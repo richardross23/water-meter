@@ -9,6 +9,26 @@ and flow rate, publishing them to MQTT for live and historical graphing.
 > Status: built, working, daily-driven on a Synchronika E61.
 > Pre-1.0; expect rough edges.
 
+![Device on the espresso machine](docs/screenshots/hero.jpg)
+<!-- Hero shot: device mounted next to the Synchronika, dial showing
+     tank %. Replace with real photo. -->
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Tank dial](docs/screenshots/dial-idle.jpg) | ![Shot in progress](docs/screenshots/dial-extracting.jpg) |
+| Idle dial — tank percentage at a glance | Mid-shot — weight + elapsed + flow on the same face |
+| ![Web UI tank panel](docs/screenshots/web-tank.png) | ![Web UI pump tuning](docs/screenshots/web-pump.png) |
+| Web UI — tank calibration + thresholds | Web UI — pump detection + sliders |
+| ![Diagnostics page](docs/screenshots/dial-diagnostics.jpg) | ![Dashboard chart](docs/screenshots/dashboard-shot.png) |
+| Diagnostics page — connectivity + sensor health | Companion dashboard — live shot curve |
+
+<!-- All screenshot files live in docs/screenshots/. Drop new images
+     in with these filenames and they'll show up here. JPEGs for
+     phone-camera photos of the device, PNGs for browser screenshots
+     of the web UI / dashboard. -->
+
 ## What it does
 
 - **Tank dial.** Round 240×240 LCD shows water % via a smooth Apple-watch
@@ -79,6 +99,18 @@ list.
 
 ## Quick start
 
+### Prerequisites
+
+| | |
+|---|---|
+| **Python 3.9+** | ESPHome runs on it. `python3 --version` to check. |
+| **ESPHome 2025.5+** | `pipx install esphome` (recommended) or `brew install esphome`. |
+| **USB-to-serial driver** | Waveshare ESP32-S3-Touch-LCD-1.28-B uses a CH343P chip. macOS auto-detects (look for `/dev/cu.usbmodem*`). Windows: install the [WCH CH343 driver](https://www.wch-ic.com/downloads/CH343SER_ZIP.html). Linux: kernel 5.9+ has it built in. |
+| **MQTT broker** *(optional)* | Mosquitto on the LAN if you want telemetry. Drop the `mqtt: !include packages/mqtt.yaml` line in your top-level YAML to skip. |
+| **Home Assistant** *(optional)* | The device exposes a native ESPHome API. HA auto-discovers it. See [`docs/home-assistant.md`](docs/home-assistant.md). |
+
+### Steps
+
 ```sh
 git clone https://github.com/richardross23/water-meter.git
 cd water-meter
@@ -91,23 +123,136 @@ $EDITOR firmware/secrets.yaml   # WiFi creds + Mosquitto broker IP
 #    firmware/coffee-tank.yaml — substitution `acaia_mac` near the
 #    top, find it via device logs once your Lunar is on.
 
-# 3. Install ESPHome (one of):
-brew install esphome
-# or
-pipx install esphome
+# 3. Plug in via USB. macOS:
+ls /dev/cu.usbmodem*
+#    → /dev/cu.usbmodem5B5E1334771   (yours will differ)
 
-# 4. Flash. Coffee-tank wants USB the first time (bootloader + custom
-#    partition table). Water-tank-headless can OTA from any board:
+# 4. First flash MUST be over USB (bootloader + custom partition
+#    table land). Subsequent updates can go OTA.
 esphome run firmware/coffee-tank.yaml --device /dev/cu.usbmodem<XXX>
-# or
-esphome run firmware/examples/water-tank-headless.yaml
 
-# 5. Reach the web UI by the device's IP. mDNS is disabled to save
-#    flash; check your DHCP server or set a router-side reservation.
+# 5. Watch logs — you'll see WiFi connect, MQTT connect, then the
+#    device IP. mDNS is disabled to save flash; bookmark the IP
+#    or set a router-side DHCP reservation.
+
+# 6. Reach the web UI:
 open http://192.168.X.Y/
 ```
 
-After first boot, calibrate the tank — see [`docs/calibration.md`](docs/calibration.md).
+For headless water-tank only (no LCD, any ESP32 + RCWL-9610):
+
+```sh
+# 1. Set board variant + I²C pins in examples/water-tank-headless.yaml
+#    if your board differs from the default esp32-s3-devkitc-1.
+# 2. Flash:
+esphome run firmware/examples/water-tank-headless.yaml --device /dev/cu.usbmodem<XXX>
+```
+
+After first boot, calibrate the tank — see the [Hardware
+assembly](#hardware-assembly--ultrasonic-sensor) section below or
+[`docs/calibration.md`](docs/calibration.md) for full detail.
+
+## Hardware assembly — ultrasonic sensor
+
+Getting the RCWL-9610 onto the bus and physically mounted took the most
+fiddly bench time on this build. Worth its own walkthrough.
+
+### 1. Source the sensor
+
+[PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
+is the easy path — it's a packaged RCWL-9610 with a SH1.0 connector and
+3.3 V tolerance built in. Bare RCWL-9610 modules also work but you'll
+need to wire VCC / GND / SDA / SCL yourself and confirm 3.3 V logic.
+
+> **Buy at least one spare.** SH1.0 cables are easy to break and the
+> chip itself is cheap. The maintainer keeps two on the bench.
+
+### 2. Wire to bus_external
+
+The Waveshare board exposes I²C on the **P2 GPIO_OUT** 12-pin SH1.0
+header. Default substitutions in `tank_ultrasonic.yaml` use
+**SDA = GPIO15** and **SCL = GPIO16**. Power the sensor from the **3V3**
+pin (NOT 5 V VSYS — both red wires on the cable look identical at first
+glance and one will fry the chip).
+
+Full wire-colour map and "the two reds are not interchangeable"
+explanation in [`docs/pinout.md`](docs/pinout.md). Read it before you
+crimp anything.
+
+For other ESP32 boards, override the pins in your top-level YAML:
+
+```yaml
+substitutions:
+  sda_pin: GPIO21    # whatever your board uses
+  scl_pin: GPIO22
+```
+
+### 3. Mount it physically
+
+The sensor reads distance from itself to the **water surface** by
+ultrasonic time-of-flight. Mounting requirements:
+
+- **Above the tank, pointing straight down** at the water. Off-axis
+  mounting throws the ping into the tank wall and gives spurious long
+  readings.
+- **Sensor face ≥ 30 mm above the highest expected water level.** The
+  RCWL-9610's acoustic dead zone is ~30 mm; closer than that returns
+  noise/NaN. The firmware handles the dead zone (flips to FULL after
+  sustained no-signal), but you lose granularity for the top ~2 cm.
+- **Through the tank lid is fine** — drill a 16 mm hole, slot the
+  sensor through, secure with foam tape or a 3D-printed bracket.
+- **Avoid right above the inlet/outlet** — turbulence at refill or
+  during pump-on will read as noise.
+
+### 4. Verify on the bus
+
+Plug in via USB, flash the firmware, watch the logs. Look for the I²C
+scan output:
+
+```
+[I][i2c.arduino:096]: Results from i2c bus scan:
+[I][i2c.arduino:102]: Found i2c device at address 0x57   ← RCWL-9610
+[I][i2c.arduino:102]: Found i2c device at address 0x19   ← LIS3DH (if present)
+```
+
+If 0x57 isn't there, double-check SDA/SCL aren't swapped, the sensor
+has 3V3 (not 5V), and the SH1.0 connector is fully seated.
+
+### 5. Calibrate via the web UI
+
+The firmware exposes two-point linear calibration as runtime number
+entities + capture buttons. No YAML edit / reflash needed:
+
+1. Empty the tank to your "0 %" mark (e.g. just above the refill
+   cutout).
+2. In the web UI, scroll to the **Tank** group and press **Calibrate
+   Tank: Empty**. The current sensor reading is captured into
+   `Tank Cal — Empty (mm)`.
+3. Mark the geometric mid-point between brim and your empty mark on
+   the tank wall (a strip of tape works). Fill to that mark.
+4. Press **Calibrate Tank: 50%**. Reading captured.
+5. Done. The dial now reads 0 %–100 % linearly.
+
+Initial values (`tank_d_empty: 184`, `tank_d_brim: 6`) are the
+maintainer's Synchronika anchors — if you have a Synchronika tank with
+the sensor on the lid, the dial does something sensible from first
+boot. Your calibration overrides them via `restore_value: true`.
+
+Full algorithm explanation (median filter + trust gate +
+all-NaN-flips-to-FULL) in [`docs/calibration.md`](docs/calibration.md).
+
+## Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---------|--------------------|
+| **Device not visible on the network** | (1) WiFi creds wrong → check `secrets.yaml`. (2) Watch USB serial logs (`esphome logs firmware/coffee-tank.yaml`) for connect failures. (3) WiFi networks > 2.4 GHz only — ESP32-S3 doesn't do 5 GHz. |
+| **Web UI not loading at the device IP** | (1) Device hasn't finished booting (~10 s). (2) Wrong IP — mDNS is disabled, check your router's DHCP table. (3) Browser cached old version after the OTA — Cmd+Shift+R / Ctrl+Shift+R for a hard reload. |
+| **I²C scan doesn't show 0x57 (RCWL)** | (1) SDA/SCL swapped at the sensor end. (2) Sensor on 5 V instead of 3.3 V (chip dead — replace, can't recover). (3) SH1.0 connector not fully seated. (4) Cable cut/crushed. |
+| **Tank reads NaN constantly** | (1) Sensor ≥ 30 mm from water surface? (2) Surface calm? (Refill turbulence kills readings for ~10 s.) (3) Run with `logger.level: DEBUG` in `core.yaml` and watch for `tank` lines. |
+| **MQTT not connecting** | (1) `mqtt_broker` in `secrets.yaml` is the broker's IP, not hostname. (2) Broker is up and listening on 1883 (`mosquitto_sub -h <ip> -t '#' -v` from another box). (3) For fully-offline builds, drop the `mqtt: !include packages/mqtt.yaml` line. |
+| **Acaia not pairing** | (1) `acaia_mac` substitution matches your scale's actual MAC (find it in serial logs once the scale is on: `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`). (2) Scale is on (it auto-sleeps; tap the button). (3) BLE adapter healthy — try the **Reconnect BLE** action page button. |
+| **Pump detection mis-firing on kitchen noise** | The firmware uses a 3 s sustain + Acaia-paired gate to filter most kitchen footsteps. If you're still seeing false triggers, raise `Pump Threshold` slightly via the web UI; it persists across reboots. |
+| **Watchdog reboots after pulling shots** | Should not happen on the current build. If it does, MQTT raw-archive is the usual culprit — check `_full.yaml` for the `pump_persistence` section and either disable temporarily or report a bug. |
 
 ## Documentation
 
