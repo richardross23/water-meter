@@ -357,6 +357,14 @@ globals:
     restore_value: false
   # Latest accelerometer magnitude (g), HPF'd. Read by a template sensor
   # so the web UI shows a live numeric value during tuning.
+  # Latest 100 ms RMS envelope of the HPF'd accel magnitude — the same
+  # signal the Schmitt trigger uses for pump_on/off detection. Sampled
+  # by the Calibrate Pump button to auto-tune pump_threshold against
+  # the user's specific pump. Updated every drain tick (~100 Hz).
+  - id: latest_pump_envelope
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
   - id: latest_pump_mag
     type: float
     initial_value: '0.0f'
@@ -1295,6 +1303,12 @@ interval:
           // style threshold tuning, which is per-sample mag — not the
           // detector's envelope.
           id(latest_pump_mag) = mag;
+          // Expose latest envelope value too — the Calibrate Pump button
+          // samples this at 100 ms intervals to auto-tune pump_threshold
+          // against whatever the user's specific pump produces. NOTE:
+          // this is the SAME envelope the detector's Schmitt trigger
+          // uses, so calibrating against it directly is the right thing.
+          id(latest_pump_envelope) = envelope;
 
 
   # The RCWL state machine lives in packages/tank_ultrasonic.yaml.
@@ -2304,3 +2318,92 @@ sensor:
               id(peak_flow_g_s) = x;
             }
             return x;
+
+# ─────────────────────────────────────────────────────────────────
+# Calibrate Pump button — auto-tunes pump_threshold to whatever the
+# user's specific pump produces. Open-source-ready: someone with a
+# rotary pump (~3-5× quieter than a vibration pump) doesn't have to
+# guess at the right threshold via trial and error.
+#
+# How it works:
+#   1. User starts a pull / flush on their machine, then presses
+#      this button. (Order doesn't matter — just have the pump
+#      running by the time the sample window starts.)
+#   2. Device samples id(latest_pump_envelope) every 100 ms for 8 s
+#      (= 80 samples). 8 s spans the 3 s sustain window with margin.
+#   3. Computes the 10th-percentile of the samples — approximately
+#      the worst-case low envelope value during sustained pump-on,
+#      ignoring brief dips that the detector handles via hysteresis.
+#   4. Sets pump_threshold = 0.6 × p10. That gives 40 % headroom
+#      below the worst-case real-pump reading, so the 3 s sustain
+#      check is reliably crossable. The auto-derived disengage
+#      threshold (pump_threshold × 0.5 = 30 % of p10) sits low
+#      enough that envelope dips below it cleanly when pump stops.
+#   5. Publishes the new threshold via id(pump_threshold).publish_state(),
+#      which is restore_value: true so the result survives reboots.
+#
+# Refuses + logs if (a) sample mean is below the existing threshold
+# (pump probably wasn't actually running — would tune the floor to
+# ambient noise) or (b) computed result is outside the entity's
+# min/max range. Either way, leaves the existing threshold alone.
+button:
+  - platform: template
+    name: "Calibrate Pump"
+    web_server:
+      sorting_group_id: sg_pump
+      sorting_weight: 25
+    on_press:
+      then:
+        - lambda: |-
+            ESP_LOGI("pump_cal", "starting 8 s sample of latest_pump_envelope...");
+        - delay: 100ms
+        # 80 samples × 100 ms = 8 s window.
+        - repeat:
+            count: 80
+            then:
+              - lambda: |-
+                  static float samples[80] = {0};
+                  static uint8_t idx = 0;
+                  if (idx < 80) {
+                    samples[idx++] = id(latest_pump_envelope);
+                  }
+                  if (idx == 80) {
+                    // Sort in place (insertion sort, fine for n=80).
+                    for (uint8_t i = 1; i < 80; i++) {
+                      float v = samples[i]; int8_t j = i - 1;
+                      while (j >= 0 && samples[j] > v) {
+                        samples[j+1] = samples[j]; j--;
+                      }
+                      samples[j+1] = v;
+                    }
+                    // p10 (8th value out of 80, 0-indexed) and mean
+                    // for the sanity check.
+                    float p10  = samples[8];
+                    float sum  = 0.0f;
+                    for (uint8_t i = 0; i < 80; i++) sum += samples[i];
+                    float mean = sum / 80.0f;
+                    float current = id(pump_threshold).state;
+                    float proposed = 0.6f * p10;
+                    ESP_LOGI("pump_cal",
+                             "samples mean=%.5f p10=%.5f current_thresh=%.5f proposed=%.5f",
+                             mean, p10, current, proposed);
+                    if (mean < current) {
+                      ESP_LOGW("pump_cal",
+                               "REFUSED: sample mean %.5f below current threshold %.5f — "
+                               "pump probably wasn't running. Threshold unchanged.",
+                               mean, current);
+                    } else if (proposed < 0.0005f || proposed > 0.1f) {
+                      ESP_LOGW("pump_cal",
+                               "REFUSED: proposed %.5f outside number entity range. "
+                               "Threshold unchanged.", proposed);
+                    } else {
+                      ESP_LOGI("pump_cal",
+                               "ACCEPTED: setting pump_threshold = %.5f (was %.5f)",
+                               proposed, current);
+                      auto call = id(pump_threshold).make_call();
+                      call.set_value(proposed);
+                      call.perform();
+                    }
+                    idx = 0;  // reset for next press
+                  }
+              - delay: 100ms
