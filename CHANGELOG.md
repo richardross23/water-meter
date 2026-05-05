@@ -2,21 +2,42 @@
 
 Reverse-chronological. Dates are local (Australia/Sydney).
 
-## 2026-05-04
+> **Note:** entries before 2026-05-03 reference a VL53L1X laser distance
+> sensor that has since been replaced by the RCWL-9610 ultrasonic — see
+> the 2026-05-05 entry. Old entries are kept for historical interest.
 
-- **Pre-open-source cleanup.** Removed the dormant raw-shot capture path
-  (`coffee_raw_capture.h` + struct-fill blocks at shot finalise + commented
-  `publish_shot_raw` calls — feature was disabled 2026-05-04 and ring buffers
-  alone now feed the retro pump-off scan). Removed the dormant VL53L1X laser
-  pipeline (sensor platform, watchdog, `last_laser_publish_ms` global,
-  `tank_distance` template, `m5k10/vl53l1x_sensor` external component). The
-  RCWL-9610 ultrasonic has driven `tank_pct` since 2026-05-03. Net
-  ~870 lines removed across YAML + deleted header. README/docs updated to
-  match. Added MIT license + LICENSE files for vendored Acaia and QMI8658
-  components.
-- **Tank calibration anchors exposed as YAML substitutions** (`tank_d_empty`,
-  `tank_d_brim`) instead of magic numbers in the lambda. Recalibration is now
-  a one-line edit at the top of `firmware/coffee-tank.yaml`.
+## 2026-05-05
+
+- **Modular package refactor.** Split the monolithic `coffee-tank.yaml` into
+  `firmware/packages/`: `core` (wifi/api/ota/logger/web_server),
+  `mqtt` (optional — drop for fully-offline builds), `theme` (espresso CSS/JS),
+  `tank_ultrasonic` (RCWL-9610 + two-point calibration), `motion_wake` (QMI8658
+  WoM). Remaining display + pump + acaia + shot-detection bits stay in
+  `_full.yaml` until cleanly extractable. New `firmware/examples/water-tank-headless.yaml`
+  demonstrates a non-coffee build at 991 KB / 12.2 % RAM (vs 1.81 MB / 19 % for the
+  full daily-driver build). See `firmware/packages/README.md`.
+- **Raw shot archive with ack handshake.** Every shot persisted to a 4 MB
+  LittleFS partition; chunked over MQTT to the dashboard with a QoS-1 completion
+  marker; dashboard publishes an ack on `coffee/shot/ack/<id>`; device deletes the
+  local file on receipt. On reconnect, any unacked files are replayed. Means a
+  broker outage during a shot doesn't lose data — verified end-to-end against a
+  12-shot backlog. Schema bumped to v3 (added `shot_start_utc` for replayed-shot
+  wallclock anchoring).
+- **Pump-on gate.** Detection now requires 3 s of sustained envelope-above-threshold
+  AND Acaia BLE connected before firing, with `shot_start_ms` backdated to the
+  start of the qualifying streak. Eliminates kitchen-noise false positives that
+  were starting phantom flushes.
+- **Runtime tank calibration.** Two new `number:` entities (`tank_cal_d_empty_mm`,
+  `tank_cal_d_50_mm`) plus matching capture buttons in the web UI. Recalibration
+  no longer requires a YAML edit + reflash — empty the tank, press a button,
+  fill to mid, press another. The YAML substitutions (`tank_d_empty`, `tank_d_brim`)
+  are now first-boot defaults only.
+- **Removed the dormant VL53L1X laser pipeline** (sensor platform, watchdog,
+  `last_laser_publish_ms` global, `tank_distance` template, `m5k10/vl53l1x_sensor`
+  external component). The RCWL-9610 ultrasonic has driven `tank_pct` since
+  2026-05-03.
+- **MIT licence** at top level, plus vendored MIT licences for the patched
+  Acaia and QMI8658 components.
 
 ## 2026-04-28
 

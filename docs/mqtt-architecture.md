@@ -1,9 +1,11 @@
 # Shot Logging — Broker + Receiver Architecture
 
-> **Status:** wireframe / future-state design. The firmware in this repo
-> is **ready to publish** to MQTT once a broker is configured. Until then
-> the firmware logs each completed shot at `INFO` level to ESPHome's API
-> log stream and otherwise stores nothing.
+> **Status:** shipped. The firmware publishes shot lifecycle + per-sample
+> weight + a chunked raw-archive stream to MQTT, with an ack handshake
+> so a broker outage during a shot doesn't lose data — files persist on
+> the device's LittleFS partition until acked. See `firmware/packages/mqtt.yaml`
+> for the broker config and `firmware/coffee_raw_capture.h` for the
+> per-shot payload schema.
 
 ## Goal
 
@@ -148,23 +150,21 @@ For auth in v2: generate a password file with `mosquitto_passwd`,
 mount it via a `password_file` directive, and in the firmware
 substitute `mqtt_username` / `mqtt_password`.
 
-## Firmware — enabling MQTT once the broker is up
+## Firmware — MQTT setup
 
-Add this block to `firmware/coffee-tank.yaml` (currently absent on
-purpose so an unconfigured broker doesn't crash-loop the device):
+MQTT is wired up via the `mqtt` package. To use it, include
+`packages/mqtt.yaml` in your top-level YAML (it's already in
+`coffee-tank.yaml` and `examples/water-tank-headless.yaml`) and set
+the broker IP via the `mqtt_broker` entry in `secrets.yaml`. To run
+fully offline, just drop the `mqtt:` line from your packages list —
+no other config changes needed.
 
-```yaml
-mqtt:
-  broker: 192.168.1.X    # the Mac Mini's LAN IP
-  port: 1883
-  discovery: false       # we use ESPHome native API for HA, not MQTT discovery
-  client_id: coffee-tank
-```
-
-Then add `on_value` triggers (or use the publish actions already
-stubbed in `firmware/coffee-tank.yaml`) to publish on each event.
-Look for `// TODO mqtt:` comments in the firmware — those are the
-publish points.
+Publish points are wired in the relevant feature packages:
+`tank_ultrasonic.yaml` for `coffee/water/pct`, `_full.yaml`'s shot
+finalise lambda for `coffee/shot/start` / `coffee/shot/end` /
+`coffee/shot/sample`, and `coffee_raw_capture.h` for the chunked
+raw archive on `coffee/shot/raw` + the QoS-1 `coffee/shot/raw/complete`
+marker.
 
 ## Receiver — minimum viable logger
 
@@ -206,7 +206,7 @@ Compose entry:
     restart: unless-stopped
 ```
 
-Stored shots go into `./shots/*.json`, one file per shot. Trivially
+Stored shots go into `./shots/*.json`, one file per shot — easy to
 introspectable — `cat`, `jq`, anything.
 
 ## Live UI — sketch

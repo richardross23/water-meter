@@ -17,7 +17,7 @@ closest one and adjust the `packages:` list.
 | `theme.yaml` | "Italian Dark Roast Cabinetry" theme | — (web UI only) | `core` |
 | `tank_ultrasonic.yaml` | RCWL-9610 water level + two-point calibration + 1 Hz MQTT publish | RCWL-9610 on I²C bus_external | `core` (mqtt optional — publishes guard internally) |
 | `motion_wake.yaml` | QMI8658 IMU in Wake-on-Motion mode → bumps `last_motion_ms` to wake the display | QMI8658 on I²C bus_internal at 0x6B (Waveshare round-LCD board's on-PCB sensor) | `core`, soft dep on display package providing `last_motion_ms` |
-| `_full.yaml` | **Temporary** holding area for the un-carved remainder: display LVGL screens, pump detection, Acaia BLE, shot detection, raw archive. Will eventually split into `display_round.yaml` + `pump_detection.yaml` + `acaia.yaml` + `shot_detection.yaml` + `pump_persistence.yaml` + `espresso_ui.yaml`. | Waveshare ESP32-S3-Touch-LCD-1.28-B + LIS3DH + Acaia Lunar (the maintainer's daily setup) | `core`, `mqtt`, `tank_ultrasonic`, `motion_wake` |
+| `_full.yaml` | **Temporary** holding area for the not-yet-extracted remainder: display LVGL screens, pump detection, Acaia BLE, shot detection, raw archive. Will eventually split into `display_round.yaml` + `pump_detection.yaml` + `acaia.yaml` + `shot_detection.yaml` + `pump_persistence.yaml` + `espresso_ui.yaml`. | Waveshare ESP32-S3-Touch-LCD-1.28-B + LIS3DH + Acaia Lunar (the maintainer's daily setup) | `core`, `mqtt`, `tank_ultrasonic`, `motion_wake` |
 
 ## Build modes
 
@@ -25,13 +25,13 @@ The four common combinations and where each one stands today:
 
 | Mode | What | Packages | Status |
 |------|------|----------|--------|
-| **1. Tank only (headless)** | RCWL → MQTT/HTTP, no display | `core` + `mqtt` + `tank` | ✅ shipping as `examples/water-tank-headless.yaml` |
-| **2. Tank + Acaia (offline)** | RCWL + scale, fully local, no broker | `core` + `tank` + (acaia) | ⏳ deferred — needs `acaia.yaml` carved out of `_full.yaml`, with mqtt-publish guards added so it compiles without `mqtt.yaml` |
-| **3. Tank + Acaia + MQTT** | RCWL + scale + remote dashboard | `core` + `mqtt` + `tank` + (acaia) | ⏳ deferred — needs `acaia.yaml` carved out of `_full.yaml` |
-| **4. Tank + Acaia + accel + MQTT** | All sensors, full pump/shot detection (with or without LCD) | `core` + `mqtt` + `tank` + (acaia) + (pump_detection) + (shot_detection) [+ display, espresso_ui, persistence] | ⏳ deferred — needs all of `acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml` carved |
-| **Maintainer build** | All of the above + LCD + raw archive | everything in `_full.yaml` | ✅ shipping as `coffee-tank.yaml` |
+| **1. Tank only (headless)** | RCWL → MQTT/HTTP, no display | `core` + `mqtt` + `tank` | shipping as `examples/water-tank-headless.yaml` |
+| **2. Tank + Acaia (offline)** | RCWL + scale, fully local, no broker | `core` + `tank` + (acaia) | deferred — needs `acaia.yaml` extracted from `_full.yaml`, with mqtt-publish guards added so it compiles without `mqtt.yaml` |
+| **3. Tank + Acaia + MQTT** | RCWL + scale + remote dashboard | `core` + `mqtt` + `tank` + (acaia) | deferred — needs `acaia.yaml` extracted from `_full.yaml` |
+| **4. Tank + Acaia + accel + MQTT** | All sensors, full pump/shot detection (with or without LCD) | `core` + `mqtt` + `tank` + (acaia) + (pump_detection) + (shot_detection) [+ display, espresso_ui, persistence] | deferred — needs all of `acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml` extracted |
+| **Maintainer build** | All of the above + LCD + raw archive | everything in `_full.yaml` | shipping as `coffee-tank.yaml` |
 
-The deferred carves (`acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml`) are blocked by a single architectural knot: the Acaia weight handler is one inseparable lambda chain that touches shot_state, peak_weight_g, the events ring, the weight ring, `mqtt_client`, and several other globals across what *should* be 5+ packages. Cleanly splitting it requires either a focused multi-hour session OR a different abstraction (event-bus / observer pattern between packages). Tracked as the open work below.
+The deferred extracts (`acaia.yaml`, `pump_detection.yaml`, `shot_detection.yaml`) are blocked on one piece of code: the Acaia weight handler is one inseparable lambda chain that touches shot_state, peak_weight_g, the events ring, the weight ring, `mqtt_client`, and several other globals across what *should* be 5+ packages. Cleanly splitting it requires either a focused multi-hour session OR a different abstraction (event-bus / observer pattern between packages). Tracked as the open work below.
 
 ## Examples
 
@@ -75,7 +75,7 @@ Already done:
 - [x] `tank_ultrasonic.yaml` — RCWL-9610 + two-point calibration
 - [x] `motion_wake.yaml` — QMI8658 wake-on-motion
 
-Still to carve out of `_full.yaml`:
+Still to extract from `_full.yaml`:
 - [ ] `display_round.yaml` — SPI, ili9xxx, fonts, colors, backlight,
       touchscreen + the LVGL screen scaffolding (idle dial, diag page)
 - [ ] `pump_detection.yaml` — LIS3DH config, PSRAM ring buffers, 50 ms

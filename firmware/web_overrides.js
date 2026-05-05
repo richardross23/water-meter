@@ -1,11 +1,11 @@
 // coffee-tank web_server v3 theme + tooltips
 // ─────────────────────────────────────────────────────────────────
-// "Italian Dark Roast Cabinetry" theme. The bundled UI is Lit web
-// components with open shadow DOM. Outer-document CSS doesn't
-// penetrate shadow boundaries (except inheritable properties + CSS
-// custom properties), so the visual theme is delivered by injecting
-// a <style> element into every shadow root. MutationObserver catches
-// new roots as they appear (Vue-style re-renders, tab switches).
+// The bundled UI is Lit web components with open shadow DOM.
+// Outer-document CSS doesn't penetrate shadow boundaries (except
+// inheritable properties + CSS custom properties), so the visual
+// theme is delivered by injecting a <style> element into every
+// shadow root. MutationObserver catches new roots as they appear
+// (Vue-style re-renders, tab switches).
 //
 // Also adds native browser tooltips on hover for the cryptic
 // pump-tuning entities (see TOOLTIPS dict).

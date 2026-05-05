@@ -1,8 +1,6 @@
-/* coffee-tank web_server v3 theme — "Italian Dark Roast Cabinetry"
+/* coffee-tank web_server v3 theme
  * ─────────────────────────────────────────────────────────────────
- * Deep mahogany base. Crema gradient overhead. Brass-and-cream
- * typography in Fraunces. Tactile dial-style controls. Telemetry
- * rendered like vintage instrument-cluster glass.
+ * Dark mahogany base, crema accent, DM Sans + JetBrains Mono.
  *
  * Embedded via web_server.css_include and served at /0.css. Loaded
  * AFTER the bundled stylesheet — !important rules win the cascade.

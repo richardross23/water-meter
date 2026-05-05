@@ -192,14 +192,12 @@ distributing flashed devices to non-technical users. See the
 ## Hardware assembly — ultrasonic sensor
 
 Getting the RCWL-9610 onto the bus and physically mounted took the most
-fiddly bench time on this build. Worth its own walkthrough.
-
-> **Why this needs its own walkthrough.** ESPHome doesn't ship a stock
-> driver for the RCWL-9610 (or PiicoDev's variant), so the chip won't
-> "just appear" as a sensor entity even when it's on the I²C bus —
-> you need the custom polling state machine that `tank_ultrasonic.yaml`
-> provides. Include that package in your top-level YAML, or fork it and
-> adapt for a different ultrasonic chip.
+fiddly bench time on this build. ESPHome doesn't ship a stock driver
+for it (or PiicoDev's variant), so the chip won't "just appear" as a
+sensor entity even when it's on the I²C bus — you need the custom
+polling state machine that `tank_ultrasonic.yaml` provides. Include
+that package in your top-level YAML, or fork it and adapt for a
+different ultrasonic chip.
 
 ### 1. Source the sensor
 
@@ -209,7 +207,7 @@ is the easy path — it's a packaged RCWL-9610 with a SH1.0 connector and
 need to wire VCC / GND / SDA / SCL yourself and confirm 3.3 V logic.
 
 > **Buy at least one spare.** SH1.0 cables are easy to break and the
-> chip itself is cheap. The maintainer keeps two on the bench.
+> chip itself is cheap. I keep two on the bench.
 
 ### 2. Wire to bus_external
 
@@ -320,8 +318,8 @@ ESPHome firmware on the ESP32-S3, with two vendored components:
 
 Two I²C buses: `bus_internal` (touchscreen + on-board IMU) and
 `bus_external` (RCWL-9610 ultrasonic + LIS3DH accel through the SH1.0
-cable). Putting them on separate buses avoids polling contention and the
-watchdog reboots that plagued earlier passes.
+cable). Putting them on separate buses avoids polling contention and
+the watchdog reboots that an earlier single-bus design hit.
 
 Shot detection is a hybrid: the LIS3DH detects pump-on/pump-off via an
 envelope-decline algorithm at 100 Hz over the chip's hardware-filtered

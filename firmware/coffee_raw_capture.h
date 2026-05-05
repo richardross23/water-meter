@@ -69,15 +69,13 @@
 namespace coffee_telemetry {
 
 static const char *const RAW_TAG = "rawcap";
-// Schema v2: mag-only (per-axis x/y/z dropped — sensor is fixed-mounted
-// so axis decomposition adds no information for analysis). Capture rate
-// bumped to 100 Hz via FIFO drain on the LIS3DH (was ~12 Hz polling
-// single sample). Schema v1 had per-axis arrays + 20 Hz target poll.
-// Schema 3 (additive): adds optional shot_start_utc field — UTC seconds
-// since epoch captured at shot_start when SNTP is synced. Lets the
-// dashboard synthesise correct history filenames for shots that arrive
-// only via replay-on-reconnect (broker outage). Field is omitted when
-// NTP isn't yet synced; dashboard falls back to receive time.
+// Schema 3: 100 Hz mag-only accel (per-axis x/y/z dropped since the
+// sensor is fixed-mounted), parallel weight + flow arrays, events ring,
+// and an optional shot_start_utc field (UTC seconds since epoch,
+// captured at shot finalise when SNTP is synced — lets the dashboard
+// synthesise correct history filenames for shots that arrive only via
+// replay-on-reconnect after a broker outage). Field is omitted when
+// SNTP hasn't synced; dashboard falls back to receive time.
 static constexpr int      RAW_SCHEMA_VERSION = 3;
 static constexpr size_t   RAW_BUILD_CAP      = 200000;  // PSRAM JSON build buffer (raised for 100 Hz mag arrays)
 static constexpr size_t   RAW_CHUNK_BYTES    = 3500;    // safe under esp-mqtt's 4 KB cap (incl. envelope + protocol)
@@ -97,9 +95,7 @@ static constexpr uint8_t  EVENTS_MAX         = 64;
 // oldest files (by sorted filename) until free >= RAW_FREE_TARGET.
 // Both thresholds intentionally generous so we never block a write.
 //
-// Capacity targets (post USB-flash with 4 MB partition):
-//   ~4 MB usable / ~50 KB per real shot ≈ 80 shots
-//   With current 60 KB partition (pre USB-flash): ~3-5 flushes only
+// Capacity: ~4 MB usable / ~50 KB per real shot ≈ 80 shots before cleanup.
 static const char *const RAW_SHOTS_DIR    = "/shots";
 static const char *const RAW_PARTITION    = "shots";       // partitions.csv label
 static constexpr size_t  RAW_FREE_FLOOR   = 50  * 1024;    // start cleanup below this
