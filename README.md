@@ -256,6 +256,17 @@ ultrasonic time-of-flight. Mounting requirements:
 - **Avoid right above the inlet/outlet** — turbulence at refill or
   during pump-on will read as noise.
 
+![Sensor mounted under the tank lid](docs/screenshots/sensor-mount.jpg)
+
+> Maintainer's actual mount: RCWL-9610 (the green PCB with the two
+> transducer eyes) attached to the underside of the Synchronika's
+> tank lid with foam tape, transducer facing down toward the water.
+> The smaller blue board to its left is a leftover VL53L1X laser
+> from an earlier iteration — still powered (green LED) but no
+> longer read by the firmware (see [`CHANGELOG.md`](CHANGELOG.md)).
+> Cable is the spliced SH1.0 from the Waveshare board's external
+> bus connector.
+
 ### 4. Verify on the bus
 
 Plug in via USB, flash the firmware, watch the logs. Look for the I²C
