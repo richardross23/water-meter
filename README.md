@@ -194,6 +194,13 @@ distributing flashed devices to non-technical users. See the
 Getting the RCWL-9610 onto the bus and physically mounted took the most
 fiddly bench time on this build. Worth its own walkthrough.
 
+> **Why this needs its own walkthrough.** ESPHome doesn't ship a stock
+> driver for the RCWL-9610 (or PiicoDev's variant), so the chip won't
+> "just appear" as a sensor entity even when it's on the I²C bus —
+> you need the custom polling state machine that `tank_ultrasonic.yaml`
+> provides. Include that package in your top-level YAML, or fork it and
+> adapt for a different ultrasonic chip.
+
 ### 1. Source the sensor
 
 [PiicoDev Ultrasonic Rangefinder](https://core-electronics.com.au/piicodev-ultrasonic-rangefinder.html)
