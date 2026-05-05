@@ -4,9 +4,10 @@ substitutions:
   # External I²C bus (RCWL-9610 ultrasonic + LIS3DH accelerometer). Avoid GPIO5/6/7/13 (CST816 touch + internal bus).
   sda_pin: GPIO15
   scl_pin: GPIO16
-  # Acaia Lunar 2021 MAC address. To find: power on the scale and watch
-  # logs for `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`.
-  acaia_mac: "60:8A:10:38:5A:77"
+  # Acaia Lunar 2021 MAC address — set in secrets.yaml. To find:
+  # power on the scale and watch logs for
+  # `Found device XX:XX:XX:XX:XX:XX ... name='LUNAR-XXXXXX'`.
+  acaia_mac: !secret acaia_mac
   # Tank calibration anchors (mm). Distance from sensor to water surface
   # at 0% and 100% fill. See docs/calibration.md to recalibrate.
   tank_d_empty: "184.0f"
