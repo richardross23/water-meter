@@ -115,9 +115,11 @@ list.
 git clone https://github.com/richardross23/water-meter.git
 cd water-meter
 
-# 1. Configure secrets
+# 1. Configure secrets — WiFi SSID + password + (optional) MQTT
+#    broker IP. The example file has comments explaining each entry,
+#    including the 2.4 GHz-only constraint on ESP32-S3.
 cp firmware/secrets.yaml.example firmware/secrets.yaml
-$EDITOR firmware/secrets.yaml   # WiFi creds + Mosquitto broker IP
+$EDITOR firmware/secrets.yaml
 
 # 2. (Coffee-tank build only) set your Acaia's MAC address in
 #    firmware/coffee-tank.yaml — substitution `acaia_mac` near the
