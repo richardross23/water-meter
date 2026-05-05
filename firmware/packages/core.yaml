@@ -1,0 +1,86 @@
+# core.yaml — universal infrastructure for any build of this firmware.
+# ─────────────────────────────────────────────────────────────────────
+# Network, OTA, logging, time sync, and a base MQTT + HTTP server.
+# Required by every example yaml — feature packages assume these
+# exist. Nothing here is hardware-specific.
+#
+# What lands on the bus:
+#   • WiFi (credentials from secrets.yaml: wifi_ssid + wifi_password)
+#   • Native API (HA / esphome CLI)
+#   • OTA (firmware updates)
+#   • Logger (UART + auto-relay to coffee-tank/debug on MQTT)
+#   • SNTP time sync (drives shot_start_utc in raw payloads)
+#   • MQTT client with birth/will state on coffee/device/state
+#     (broker IP from secrets.yaml: mqtt_broker)
+#   • Web server v3 on port 80 (theme css/js comes from theme.yaml)
+#
+# Substitutions consumed (with defaults — top-level may override):
+#   devicename        — ESPHome node name (sets MQTT client_id too)
+#   friendname        — human-readable name in the web UI
+
+substitutions:
+  devicename: coffee-tank
+  friendname: Coffee Tank
+
+logger:
+  # The Waveshare board routes USB-C through CH343P → UART0; the ESPHome
+  # default of USB_CDC goes nowhere on that hardware. Other ESP32 boards
+  # may need to set this back to USB_CDC at the top level.
+  hardware_uart: UART0
+  baud_rate: 115200
+  level: INFO
+
+api:
+  reboot_timeout: 0s   # don't self-reboot without an API client; we use MQTT
+
+ota:
+  - platform: esphome
+
+# SNTP — used to stamp every raw shot payload with shot_start_utc so
+# the dashboard can synthesise correct history-row filenames for shots
+# that miss the live MQTT stream and only land via replay-on-reconnect.
+# Without this, replayed shots have no anchor for actual brew time.
+time:
+  - platform: sntp
+    id: sntp_time
+
+# MQTT — base config. Feature packages contribute additional on_connect
+# actions (e.g. pump_persistence adds the replay-on-reconnect lambda).
+# ESPHome merges on_connect lists across packages, preserving order
+# of declaration.
+#
+# No topic_prefix: we publish only the topics we actually use, and only
+# at controlled rates. ESPHome's default behaviour with a topic_prefix
+# is to auto-publish every sensor's state on every change, which under
+# WiFi/broker stalls produces multi-second main-loop blocks that drop
+# BLE callbacks. Explicit beats implicit.
+mqtt:
+  id: mqtt_client
+  broker: !secret mqtt_broker
+  port: 1883
+  client_id: ${devicename}
+  discovery: false               # HA uses the native API, not MQTT discovery
+  birth_message:
+    topic: coffee/device/state
+    payload: online
+    retain: true
+  will_message:
+    topic: coffee/device/state
+    payload: offline
+    retain: true
+
+# Web server v3 — base. Feature packages may add css_include /
+# js_include (theme.yaml) and per-entity web_server: { sorting_group_id }
+# references.
+web_server:
+  port: 80
+  version: 3
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# mDNS disabled to save ~24 KB flash. Reach the device by IP — bookmark
+# the address shown by your DHCP server or set a router-side reservation.
+mdns:
+  disabled: true

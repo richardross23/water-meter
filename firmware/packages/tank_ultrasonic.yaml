@@ -1,0 +1,314 @@
+# tank_ultrasonic.yaml — water level sensing via RCWL-9610 ultrasonic.
+# ─────────────────────────────────────────────────────────────────────
+# Hardware: RCWL-9610 module on I²C address 0x57. Default pinout
+# matches the Waveshare ESP32-S3-Touch-LCD-1.28-B's external SH1.0
+# connector (SDA=GPIO15, SCL=GPIO16). Override sda_pin / scl_pin
+# substitutions at top level for other boards.
+#
+# Self-contained, no dependencies beyond core.yaml.
+#
+# What it provides:
+#   • i2c bus_external (also used by pump_detection.yaml)
+#   • Tank Distance (mm) — raw measurement
+#   • Tank Percent Full — calibrated 0-100% with median smoothing
+#   • Two-point linear calibration via web UI (Empty + 50%)
+#   • Periodic MQTT publish to coffee/water/pct
+#   • Full Display Threshold knob — pct at which dial reads "FULL"
+#
+# What it consumes (from substitutions, default to maintainer's setup):
+#   • sda_pin / scl_pin — I²C bus pins
+#   • tank_d_empty / tank_d_brim — calibration anchors (mm), used as
+#     fallbacks if user hasn't entered runtime values yet
+
+substitutions:
+  sda_pin: GPIO15
+  scl_pin: GPIO16
+  tank_d_empty: "184.0f"
+  tank_d_brim: "6.0f"
+
+i2c:
+  - id: bus_external
+    sda: $sda_pin
+    scl: $scl_pin
+    scan: true
+    frequency: 100kHz
+
+globals:
+  - id: latest_ultrasonic_mm
+    type: float
+    initial_value: 'NAN'
+    restore_value: false
+  - id: ultrasonic_state
+    type: uint8_t
+    initial_value: '0'
+    restore_value: false
+  - id: last_ultrasonic_read_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: last_valid_distance_mm
+    type: float
+    initial_value: '0.0f'
+    restore_value: false
+  # Set by the tank_pct sensor lambda when pct >= full_display_threshold.
+  # Read by display package widgets to render "FULL" instead of a number.
+  - id: tank_pct_is_full
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+
+mqtt:
+  on_connect:
+    # Fresh subscriber should see current tank % immediately.
+    # NOTE: this fires before MQTTClientComponent.state_ transitions
+    # to CONNECTED so it silently fails on the connect-trigger event.
+    # The 1 Hz periodic publisher in the interval block below handles
+    # the actual delivery; this on_connect line is kept for clarity
+    # of intent and harmless in practice.
+    - mqtt.publish:
+        topic: coffee/water/pct
+        retain: true
+        payload: !lambda |-
+          static char buf[8];
+          snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
+          return buf;
+
+interval:
+  # 1 Hz manual MQTT publisher — explicit rate avoids ESPHome's default
+  # publish-on-every-state-change behaviour, which under broker stalls
+  # produces multi-second main-loop blocks.
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(mqtt_client).is_connected()
+                  && !std::isnan(id(tank_pct).state);
+          then:
+            - mqtt.publish:
+                topic: coffee/water/pct
+                retain: true
+                payload: !lambda |-
+                  static char buf[8];
+                  snprintf(buf, sizeof(buf), "%.0f", id(tank_pct).state);
+                  return std::string(buf);
+
+  # RCWL-9610 ultrasonic ranger state machine. The chip's I²C
+  # protocol is:
+  #   1) Write 0x01 to address 0x57 to trigger a measurement.
+  #   2) Wait ~70-200 ms for the ping + echo + computation.
+  #   3) Read 3 bytes; the distance in MICROMETRES big-endian.
+  # We can't block the main loop for 200 ms, so split across ticks:
+  # state 0 = trigger, state 1 = cooldown (skip), state 2 = read +
+  # advance back to 0.
+  #
+  # Tick rate: 500 ms × 3 states = 1500 ms cycle (~0.66 Hz). Tank
+  # water level changes over MINUTES — 0.66 Hz is plenty. Faster
+  # ticks caused I²C contention with the LIS3DH FIFO drain on the
+  # same bus_external, starving the accel polling lambda.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          auto bus = id(bus_external);
+          uint8_t state = id(ultrasonic_state);
+          if (state == 0) {
+            uint8_t cmd = 0x01;
+            if (bus->write(0x57, &cmd, 1) == i2c::ERROR_OK) {
+              id(ultrasonic_state) = 1;
+            }
+          } else if (state == 1) {
+            id(ultrasonic_state) = 2;
+          } else {
+            uint8_t buf[3] = {0};
+            if (bus->read(0x57, buf, 3) == i2c::ERROR_OK) {
+              id(last_ultrasonic_read_ms) = millis();
+              uint32_t dist_um = ((uint32_t)buf[0] << 16)
+                               | ((uint32_t)buf[1] <<  8)
+                               | (uint32_t)buf[2];
+              float dist_mm = dist_um / 1000.0f;
+              if (dist_mm > 30.0f && dist_mm < 5000.0f) {
+                id(latest_ultrasonic_mm) = dist_mm;
+              } else {
+                id(latest_ultrasonic_mm) = NAN;
+              }
+            }
+            id(ultrasonic_state) = 0;
+          }
+
+sensor:
+  - platform: template
+    name: "Tank Distance (mm)"
+    id: tank_ultrasonic_mm
+    unit_of_measurement: "mm"
+    accuracy_decimals: 0
+    update_interval: 1s
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 10
+    lambda: |-
+      return id(latest_ultrasonic_mm);
+
+  - platform: template
+    name: "Tank Percent Full"
+    id: tank_pct
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 20
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 200ms
+    # Linear two-point calibration. Slope is pinned by D_empty (0%)
+    # and D_50 (50%); we extrapolate to the brim because the RCWL's
+    # ~30 mm dead zone makes 100% unmeasurable. The trust gate at
+    # the bottom converts a sustained no-signal window to FULL,
+    # which is "calculate to brim, when we get inside the sensor
+    # usable range we say FULL". See docs/calibration.md.
+    lambda: |-
+      auto calibrated_pct = [](float d) -> float {
+        float d_empty = id(tank_cal_d_empty_mm).state;
+        float d_50    = id(tank_cal_d_50_mm).state;
+        if (std::isnan(d_empty) || std::isnan(d_50) || d_empty <= d_50) {
+          d_empty = ${tank_d_empty};
+          d_50    = (${tank_d_empty} + ${tank_d_brim}) / 2.0f;
+        }
+        float pct = 50.0f * (d_empty - d) / (d_empty - d_50);
+        if (pct > 100.0f) pct = 100.0f;
+        if (pct < 0.0f)   pct = 0.0f;
+        return pct;
+      };
+
+      // 10-sample ring buffer (~3 s at the lambda's 5 Hz tick).
+      static const uint8_t WIN = 10;
+      static float buf[WIN];
+      static bool buf_initialised = false;
+      if (!buf_initialised) {
+        for (uint8_t i = 0; i < WIN; i++) buf[i] = NAN;
+        buf_initialised = true;
+      }
+      static uint8_t idx = 0;
+
+      float dist_mm = id(latest_ultrasonic_mm);
+      buf[idx] = dist_mm;
+      idx = (idx + 1) % WIN;
+
+      // MEDIAN of valid samples — robust against ultrasonic outliers
+      // (wall reflections read longer than truth occasionally).
+      float valids[WIN];
+      uint8_t valid_count = 0;
+      for (uint8_t i = 0; i < WIN; i++) {
+        if (!std::isnan(buf[i])) valids[valid_count++] = buf[i];
+      }
+      float median_dist = NAN;
+      if (valid_count > 0) {
+        for (uint8_t i = 1; i < valid_count; i++) {
+          float v = valids[i]; int8_t j = i - 1;
+          while (j >= 0 && valids[j] > v) { valids[j+1] = valids[j]; j--; }
+          valids[j+1] = v;
+        }
+        median_dist = valids[valid_count / 2];
+        id(last_valid_distance_mm) = median_dist;
+      }
+
+      // Trust gate. Below 70% valid: hold last. All-NaN > 10 s: peg FULL.
+      const uint8_t TRUST_THRESHOLD = (WIN * 7) / 10;
+      static float last_trusted_pct = NAN;
+      static uint32_t last_any_signal_ms = 0;
+      if (valid_count >= TRUST_THRESHOLD) {
+        last_trusted_pct = calibrated_pct(median_dist);
+        last_any_signal_ms = millis();
+      } else if (valid_count > 0) {
+        last_any_signal_ms = millis();
+      }
+      float pct;
+      if (millis() - last_any_signal_ms > 10000) {
+        pct = 100.0f;
+      } else if (!std::isnan(last_trusted_pct)) {
+        pct = last_trusted_pct;
+      } else {
+        pct = 100.0f;
+      }
+      id(tank_pct_is_full) = pct >= id(full_display_threshold).state;
+      return pct;
+
+number:
+  - platform: template
+    name: "Full Display Threshold (%)"
+    id: full_display_threshold
+    unit_of_measurement: "%"
+    min_value: 50
+    max_value: 99
+    step: 1
+    initial_value: 85
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 60
+
+  # Tank calibration — two-point linear (0% + 50%). Capture via the
+  # buttons below or type measured values directly. See docs/calibration.md.
+  - platform: template
+    name: "Tank Cal — Empty (mm)"
+    id: tank_cal_d_empty_mm
+    unit_of_measurement: "mm"
+    min_value: 30
+    max_value: 500
+    step: 0.1
+    initial_value: 184
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 30
+  - platform: template
+    name: "Tank Cal — 50% (mm)"
+    id: tank_cal_d_50_mm
+    unit_of_measurement: "mm"
+    min_value: 30
+    max_value: 500
+    step: 0.1
+    initial_value: 95
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 50
+
+button:
+  - platform: template
+    name: "Calibrate Tank: Empty"
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 40
+    on_press:
+      then:
+        - lambda: |-
+            float d = id(last_valid_distance_mm);
+            if (std::isnan(d) || d < 30.0f || d > 500.0f) {
+              ESP_LOGW("cal", "empty cal rejected — invalid reading %.1f mm", d);
+              return;
+            }
+            ESP_LOGI("cal", "Tank empty calibrated at %.1f mm", d);
+        - number.set:
+            id: tank_cal_d_empty_mm
+            value: !lambda 'return id(last_valid_distance_mm);'
+  - platform: template
+    name: "Calibrate Tank: 50%"
+    web_server:
+      sorting_group_id: sg_tank
+      sorting_weight: 55
+    on_press:
+      then:
+        - lambda: |-
+            float d = id(last_valid_distance_mm);
+            if (std::isnan(d) || d < 30.0f || d > 500.0f) {
+              ESP_LOGW("cal", "50%% cal rejected — invalid reading %.1f mm", d);
+              return;
+            }
+            ESP_LOGI("cal", "Tank 50%% calibrated at %.1f mm", d);
+        - number.set:
+            id: tank_cal_d_50_mm
+            value: !lambda 'return id(last_valid_distance_mm);'

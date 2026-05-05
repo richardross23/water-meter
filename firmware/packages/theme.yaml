@@ -1,0 +1,41 @@
+# theme.yaml — espresso "Italian Dark Roast Cabinetry" theme + dashboard
+# sorting groups for the web_server v3 UI.
+# ─────────────────────────────────────────────────────────────────────
+# Two pieces:
+#   1. Light-DOM CSS variables and cascade overrides served at /0.css.
+#      Sets the dark mahogany base, crema accent palette, DM Sans + JetBrains
+#      Mono typography, scrollbars, etc.
+#   2. A shadow-DOM-piercing JavaScript injector served at /0.js. Walks
+#      every Lit shadow root (the bundle's <esp-app>, <esp-switch>,
+#      slider widgets, etc.), injects an inline <style> with the same
+#      theme rules so they apply inside shadow DOM where outer CSS can't
+#      reach. Also reasserts --primary-color = crema on :host so the
+#      bundle's default #03a9f4 doesn't bleed through.
+#
+# Sorting groups arrange entities into named sections in the dashboard
+# instead of one alphabetical mix. Entities reference these by id via
+# their own web_server: { sorting_group_id: sg_xxx } block, defined in
+# the package that owns the entity.
+#
+# Optional package — drop it from the includes list if you want the
+# vanilla bundle UI. Pure visual change, no behavioural impact.
+
+web_server:
+  css_include: web_overrides.css
+  js_include: web_overrides.js
+  sorting_groups:
+    - id: sg_tank
+      name: "Tank"
+      sorting_weight: 10
+    - id: sg_pump
+      name: "Pump / Shot Detection"
+      sorting_weight: 20
+    - id: sg_scale
+      name: "Scale"
+      sorting_weight: 30
+    - id: sg_display
+      name: "Display"
+      sorting_weight: 40
+    - id: sg_diag
+      name: "Diagnostics"
+      sorting_weight: 50
