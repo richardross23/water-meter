@@ -2227,8 +2227,28 @@ sensor:
             float g = x * 1000.0f;
             id(current_weight_g) = g;
             uint8_t st = id(shot_state);
-            if ((st == 2 || st == 3 || st == 4) && g > id(peak_weight_g)) {
-              id(peak_weight_g) = g;
+            // Peak-weight tracking. Two guards beyond the original
+            // "g > peak" rule, both motivated by real shots where
+            // a cup-lift after pump_off was capturing 100+ g spikes
+            // (lift acceleration overshoot) as the new peak:
+            //   1) Don't update peak in state 4 (DONE_DISPLAY) —
+            //      that state runs for 60 s after the shot and
+            //      cup-removal happens during it routinely.
+            //   2) Reject deltas > 5 g per sample. Real espresso
+            //      flow tops out at ~3 g/s; samples come at ~250 ms
+            //      so the largest realistic per-sample delta is
+            //      ~0.75 g. Lift/bump spikes are typically 100+ g.
+            //      5 g leaves >6× margin above max real flow.
+            if ((st == 2 || st == 3) && g > id(peak_weight_g)) {
+              float peak_delta = g - id(peak_weight_g);
+              if (peak_delta < 5.0f) {
+                id(peak_weight_g) = g;
+              } else {
+                ESP_LOGW("scale",
+                         "rejecting peak spike: g=%.1f peak=%.1f delta=%.1f "
+                         "(>5g/sample is bump/lift, not real flow)",
+                         g, id(peak_weight_g), peak_delta);
+              }
             }
             id(last_acaia_activity_ms) = millis();
             id(last_weight_notif_ms) = millis();
@@ -2264,10 +2284,16 @@ sensor:
             // Last-drop tracking during EXTRACT and AFTER_DRIP — marks
             // the moment the last meaningful weight increase arrived
             // before the Acaia went quiet on a stable surface. Used at
-            // finalise to compute after-drip duration. 0.1 g threshold
-            // = the Acaia's own resolution limit (anything smaller is
-            // quantisation noise).
-            if ((st == 2 || st == 3) && delta > 0.1f) {
+            // finalise to compute after-drip duration.
+            //
+            // Lower bound: 0.1 g is the Acaia's resolution limit
+            // (anything smaller is quantisation noise).
+            // Upper bound: 5 g/sample is the same physical-flow cap
+            // applied to peak_weight_g above. Without this, a cup-
+            // lift spike near the end of after-drip captures the
+            // bump moment as last_drop, which then mis-reports the
+            // shot's drainage time and contaminates the dashboard.
+            if ((st == 2 || st == 3) && delta > 0.1f && delta < 5.0f) {
               id(last_drop_ms) = now;
               // last_drop event isn't logged per-sample (would spam) —
               // we'll emit a single 'last_drop' event at finalise from
