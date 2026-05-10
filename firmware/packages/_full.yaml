@@ -1516,6 +1516,45 @@ interval:
               if (pump_off_retro_ts >= 0) {
                 uint32_t retro = (uint32_t) pump_off_retro_ts;
                 int32_t shift_ms = (int32_t) id(last_pump_off_ms) - (int32_t) retro;
+
+                // Sanity-check the retro candidate before overriding the
+                // live detection. Two ways the scan can pick a nonsense
+                // moment (both observed on real shots):
+                //
+                //   1. retro < first_drop: water hasn't physically started
+                //      flowing yet, so the pump can't have stopped. The
+                //      scan was tricked by a pre-infusion envelope dip.
+                //   2. retro is > 5 s before live: the scan latched on
+                //      the FIRST decay-shaped pattern in the window and
+                //      never re-entered ACTIVE (pump cycles can prevent
+                //      the 500 ms-streak re-entry). Live ran the full
+                //      shot, so a 5 s+ gap means retro fired on a false
+                //      early decay, not the real one.
+                //
+                // If either guard trips: keep live's value, log the rejection
+                // so we can audit later. Real shots stay on live's
+                // detection (within ~500 ms of mechanical pump-off, which
+                // is good enough for the dashboard) rather than getting
+                // mis-flagged as aborts.
+                bool reject = false;
+                const char *reject_reason = nullptr;
+                if (id(first_drop_ms) > 0 && retro < id(first_drop_ms)) {
+                  reject = true;
+                  reject_reason = "before first_drop";
+                }
+                if (!reject && id(last_pump_off_ms) > retro &&
+                    (id(last_pump_off_ms) - retro) > 5000) {
+                  reject = true;
+                  reject_reason = ">5s before live";
+                }
+                if (reject) {
+                  ESP_LOGW("shot",
+                           "REJECT retro pump_off at %us (%s): keeping live=%us",
+                           (unsigned)((retro - shot_start) / 1000),
+                           reject_reason,
+                           (unsigned)((id(last_pump_off_ms) - shot_start) / 1000));
+                  goto retro_skip;  // skip the override + event log below
+                }
                 ESP_LOGI("shot",
                          "pump_off retro (envelope): live=%us retro=%us shift=%dms",
                          (unsigned)((id(last_pump_off_ms) - shot_start) / 1000),
@@ -1532,6 +1571,7 @@ interval:
                   id(events_v)[ec]    = 0.0f;
                   id(events_count)    = ec + 1;
                 }
+              retro_skip: ;
               }
             }
 
