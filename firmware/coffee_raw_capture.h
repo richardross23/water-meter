@@ -212,9 +212,23 @@ inline size_t raw_build_json(char *buf, size_t cap, uint32_t shot_id,
   // post-burst tail isn't truncated when the retrospective scan rewinds
   // pump_off significantly. Fall back to retro value, then to duration,
   // for paths that don't populate live_pump_off_ms.
-  const uint32_t shot_end_for_window =
+  uint32_t shot_end_for_window =
       d.live_pump_off_ms ? d.live_pump_off_ms
       : (d.last_pump_off_ms ? d.last_pump_off_ms : shot_start + d.duration_ms);
+  // Belt-and-braces: if last_drop landed AFTER our window bound, extend
+  // the window to cover it. Two situations this protects against:
+  //   1. Normal drainage tail (last_drop is typically 100-2000 ms after
+  //      pump_off due to puck drainage + drop-fall surface tension).
+  //   2. Retro pump_off bug latching on a preinfusion envelope dip
+  //      (shot 52560202 case: pump_off → 2.8 s while real extraction
+  //      ran to 28 s). Without this guard the entire extraction's raw
+  //      data falls outside window_hi and gets excluded from the JSON,
+  //      making the shot unrecoverable. With it, the file still contains
+  //      the full extraction even if pump_off is mis-detected — the
+  //      shot can be relabelled later from the events ring.
+  if (d.last_drop_ms && d.last_drop_ms > shot_end_for_window) {
+    shot_end_for_window = d.last_drop_ms;
+  }
   const uint32_t window_lo  = shot_start - RAW_PRE_WINDOW_MS;
   const uint32_t window_hi  = shot_end_for_window + RAW_POST_WINDOW_MS;
 
