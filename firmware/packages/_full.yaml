@@ -2247,10 +2247,13 @@ sensor:
     acaia_id: lunar
     weight:
       id: scale_weight_kg
-      name: "Scale Weight"
-      web_server:
-        sorting_group_id: sg_scale
-        sorting_weight: 20
+      # Marked internal so HA / native API / web UI don't surface this
+      # in kg (Acaia component's native unit). User-facing weight is
+      # exposed as a separate template sensor "Scale Weight (g)" that
+      # reads id(scale_weight_kg).state and multiplies by 1000. Lambdas
+      # in this file still reference id(scale_weight_kg) directly — the
+      # internal flag only hides it from external clients.
+      internal: true
       filters:
         - lambda: |-
             // Scale weight handler. The shot state machine is now
