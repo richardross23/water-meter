@@ -1067,9 +1067,14 @@ interval:
               ESP_LOGW("pump", "FIFO overrun (drain too slow; samples lost)");
             }
           }
-          // Mark chip alive even if FIFO was empty.
-          id(last_lis3dh_read_ms) = millis();
+          // Only bump last_lis3dh_read_ms when the FIFO actually fed us
+          // samples. A chip that ACKs I²C but isn't streaming (e.g.
+          // wedged in a half-configured state after sensors were
+          // unplugged + replugged without rebooting) would otherwise
+          // keep the sensors glyph green while reporting zeros — the
+          // exact failure mode that hid a flat-zero accel for 10 min.
           if (fss == 0) return;
+          id(last_lis3dh_read_ms) = millis();
 
           // Step 2: burst-read fss × 6 bytes from OUT_X_L (0x28).
           // Auto-increment (bit 7) walks the register pointer through the
