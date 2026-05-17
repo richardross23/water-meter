@@ -1698,6 +1698,18 @@ interval:
                 pos += snprintf(extras + pos, sizeof(extras) - pos,
                   ",\"last_drop_at_ms\":%u", rel);
               }
+              // First drop = first sample where weight crossed ~0.5 g
+              // during EXTRACT. Already tracked in id(first_drop_ms) and
+              // used for dwell_ms; emitting it in shot/end too lets the
+              // dashboard reconstruct the full phase timeline (pump_on /
+              // first_drop / pump_off / last_drop) from summary metadata
+              // alone, without needing the live shot/sample stream.
+              uint32_t fdrop = id(first_drop_ms);
+              if (fdrop > shot_start) {
+                uint32_t rel = fdrop - shot_start;
+                pos += snprintf(extras + pos, sizeof(extras) - pos,
+                  ",\"first_drop_at_ms\":%u", rel);
+              }
               uint32_t a_start = id(last_acaia_start_ms);
               if (a_start != 0
                   && (int32_t)(a_start - shot_start) > -60000
