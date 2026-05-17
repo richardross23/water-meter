@@ -1657,6 +1657,20 @@ interval:
                 rd.aborted           = true;
                 rd.abort_reason      = reason;
                 coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+                // LIS3DH FIFO re-arm. Finalisation blocks the main loop
+                // long enough to overrun the chip's 32-sample FIFO and
+                // occasionally leaves it in a wedged "ACKs I²C but FIFO
+                // returns 0" state — which then starves the next shot's
+                // Schmitt-trigger engage streak so pump_on never fires
+                // and shot N+1 silently fails to detect. Cycling
+                // FIFO_CTRL_REG BYPASS→STREAM after the heavy work
+                // resets the FIFO state machine to a known-good state.
+                {
+                  uint8_t fc_byp[] = {0x2E, 0x00};
+                  uint8_t fc_str[] = {0x2E, 0x80};
+                  id(bus_external)->write(0x19, fc_byp, 2);
+                  id(bus_external)->write(0x19, fc_str, 2);
+                }
               } else {
                 ESP_LOGI("shot", "abort %.1fs < 1.5s: skipping raw publish + persist",
                          duration / 1000.0f);
@@ -1787,6 +1801,17 @@ interval:
               rd.aborted           = false;
               rd.abort_reason      = nullptr;
               coffee_telemetry::publish_shot_raw(id(mqtt_client), shot_start, rd);
+              // LIS3DH FIFO re-arm — see matching comment in the abort
+              // path above for rationale. This is the path that's been
+              // silently breaking second-shot detection for users who
+              // pull two shots back-to-back without a long-enough gap
+              // for the chip to organically recover.
+              {
+                uint8_t fc_byp[] = {0x2E, 0x00};
+                uint8_t fc_str[] = {0x2E, 0x80};
+                id(bus_external)->write(0x19, fc_byp, 2);
+                id(bus_external)->write(0x19, fc_str, 2);
+              }
             }
           }
 
