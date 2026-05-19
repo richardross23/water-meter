@@ -614,19 +614,8 @@ spi:
 esp32_ble_tracker:
   scan_parameters:
     interval: 1100ms
-    window: 300ms
+    window: 100ms
     active: true
-  on_ble_advertise:
-    then:
-      # Wake the screen the moment we hear the Acaia start advertising.
-      - lambda: |-
-          std::string name = x.get_name();
-          if (name.empty()) return;
-          if (name.find("LUNAR") != std::string::npos ||
-              name.find("PROCH") != std::string::npos) {
-            id(last_motion_ms) = millis();
-            id(last_acaia_activity_ms) = millis();
-          }
 
 ble_client:
   - id: lunar_ble
@@ -1670,6 +1659,7 @@ interval:
                   uint8_t fc_str[] = {0x2E, 0x80};
                   id(bus_external)->write(0x19, fc_byp, 2);
                   id(bus_external)->write(0x19, fc_str, 2);
+                  ESP_LOGI("rearm", "LIS3DH FIFO cycled (abort path)");
                 }
               } else {
                 ESP_LOGI("shot", "abort %.1fs < 1.5s: skipping raw publish + persist",
@@ -1811,6 +1801,7 @@ interval:
                 uint8_t fc_str[] = {0x2E, 0x80};
                 id(bus_external)->write(0x19, fc_byp, 2);
                 id(bus_external)->write(0x19, fc_str, 2);
+                ESP_LOGI("rearm", "LIS3DH FIFO cycled (real-shot path)");
               }
             }
           }
@@ -2312,6 +2303,27 @@ sensor:
             float g = x * 1000.0f;
             id(current_weight_g) = g;
             uint8_t st = id(shot_state);
+
+            // ─── DIAGNOSTIC (temporary) ─────────────────────────────
+            // Acaia notification rate counter — 1 Hz throttled summary
+            // so we can confirm the BLE stream is delivering at the
+            // expected ~5–10 Hz. Remove once Acaia-stream diagnosis
+            // is done.
+            {
+              static uint32_t notif_count = 0;
+              static uint32_t last_rate_log = 0;
+              notif_count++;
+              uint32_t nm2 = millis();
+              if (nm2 - last_rate_log >= 1000) {
+                ESP_LOGI("acaia_rate",
+                         "%u notifies in last %u ms (state=%u)",
+                         (unsigned) notif_count,
+                         (unsigned)(nm2 - last_rate_log),
+                         (unsigned) st);
+                notif_count = 0;
+                last_rate_log = nm2;
+              }
+            }
             // Peak-weight tracking. Two guards beyond the original
             // "g > peak" rule, both motivated by real shots where
             // a cup-lift after pump_off was capturing 100+ g spikes
@@ -2338,12 +2350,12 @@ sensor:
             id(last_acaia_activity_ms) = millis();
             id(last_weight_notif_ms) = millis();
 
-            // Log significant weight changes for diagnostics.
-            static float last_logged = -999.0f;
-            if (fabsf(g - last_logged) > 0.5f) {
-              last_logged = g;
-              ESP_LOGI("scale", "weight=%.1fg", g);
-            }
+            // ─── DIAGNOSTIC (temporary) ─────────────────────────────
+            // Was: log only on >0.5 g delta to keep the log readable.
+            // Now: log every notification so we can see the full BLE
+            // stream during a shot. Restore the 0.5 g filter once the
+            // Acaia-stream / dwell-period diagnosis is done.
+            ESP_LOGI("scale", "weight=%.2fg", g);
 
             uint32_t now = millis();
 
