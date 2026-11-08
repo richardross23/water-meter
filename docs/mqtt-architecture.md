@@ -50,9 +50,14 @@ used for unrelated home automation messages without collisions.
 | `coffee/shot/sample`         | no     | ~10 Hz during shot | Per-sample records for the live graph |
 | `coffee/shot/end`            | no     | once per shot | Final summary including the entire sample buffer |
 | `coffee/water/pct`           | yes    | on change | Water tank percentage (already exposed via the API; mirrored here for grinder + scale services to read) |
+| `coffee/grinder/last`        | yes    | once per grind | Newest grind seen by the grinder bridge; the receiver attaches it to the next shot |
+| `coffee/grinder/report`      | yes    | once a day    | Morning sync result, pushed to a phone by Home Assistant |
 
 `retain: yes` on connection-state and tank-pct topics so a fresh
-subscriber gets the current state immediately.
+subscriber gets the current state immediately. The `coffee/grinder/*`
+topics come from the grinder bridge in
+[coffee-telemetry](https://github.com/richardross23/coffee-telemetry/blob/main/tools/README.md#live-sync),
+not from this firmware.
 
 ## Message schemas
 
@@ -259,10 +264,8 @@ flow rate (g/s) on the secondary. Cleared on each `coffee/shot/start`.
 
 - **Shot quality scoring**: server-side analysis of the curve. Sudden
   flow spikes = channeling. Plateau before target weight = soft puck.
-- **Grinder correlation**: once the grinder bridge is online and
-  publishing `grinder/dose` events to the same broker, the receiver
-  can match the most recent dose to each shot and store
-  dose-extraction-yield.
+- **Extraction yield**: shots now carry the grinder's measured dose,
+  so the receiver could store dose-extraction-yield.
 - **HA notification**: subscribe HA to `coffee/shot/end`, fire a
   notification with shot stats. Optional, since the device's local
   display already shows the result.
