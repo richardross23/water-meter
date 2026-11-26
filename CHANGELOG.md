@@ -6,6 +6,14 @@ Reverse-chronological. Dates are local (Australia/Sydney).
 > sensor that has since been replaced by the RCWL-9610 ultrasonic — see
 > the 2026-05-05 entry. Old entries are kept for historical interest.
 
+## 2026-11-27
+
+- **Shorter grind advice on the post-shot screen.** "28.3s  6µm coarser" is
+  about 200 px wide in the 22 px font, wider than the circle inside the ring at
+  the subtitle's height (about 157 px). The advice now reads HOLD, `+6µm`
+  (coarser: the grinder reading goes up) or `−6µm` (finer), about 132 px with
+  the time. The small font gains H, + and −.
+
 ## 2026-11-26
 
 - **Grind advice from the shot trend.** The post-shot screen used to judge each

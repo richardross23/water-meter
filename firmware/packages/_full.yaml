@@ -532,6 +532,9 @@ mqtt:
           });
         // Grind advice, published (retained) by the shot logger after each
         // saved shot: hold, or a step finer or coarser from the shot-time trend.
+        // Shown signed ("+6µm" coarser, "−6µm" finer: the grinder reading goes
+        // up or down by that much) because "6µm coarser" beside the time is
+        // wider than the circle at the subtitle's height.
         id(mqtt_client).subscribe_json(
           "coffee/grind/advice",
           [](const std::string &topic, JsonObject root) {
@@ -540,9 +543,11 @@ mqtt:
             int step = root["step_um"] | 0;
             std::string text;
             if (strcmp(advice, "hold") == 0) {
-              text = "hold";
-            } else if (strcmp(advice, "finer") == 0 || strcmp(advice, "coarser") == 0) {
-              text = std::to_string(step) + "µm " + advice;
+              text = "HOLD";
+            } else if (strcmp(advice, "coarser") == 0) {
+              text = "+" + std::to_string(step) + "µm";
+            } else if (strcmp(advice, "finer") == 0) {
+              text = "−" + std::to_string(step) + "µm";
             }
             id(grind_advice_shot) = strtoul(shot, nullptr, 10);
             id(grind_advice_text) = text;
@@ -1939,7 +1944,7 @@ font:
   - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%/-ACDEFGILNORSUYacdefghilmnoprstuµ"
+    glyphs: "0123456789 .~%/+−-ACDEFGHILNORSUYacdefghilmnoprstuµ"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"
