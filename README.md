@@ -114,7 +114,7 @@ list.
 | | |
 |---|---|
 | **Python 3.9+** | ESPHome runs on it. `python3 --version` to check. |
-| **ESPHome 2025.5+** | Required — older versions don't support `web_server.sorting_groups`, `mode: slider` on number entities, or some of the LVGL features used here. `pipx install esphome` (recommended) or `brew install esphome`. |
+| **ESPHome 2025.5.2** | Required — older versions don't support `web_server.sorting_groups`, `mode: slider` on number entities, or some of the LVGL features used here, and 2026.4 or later don't build yet (see the 2026-11-26 entry in [CHANGELOG.md](CHANGELOG.md)). `pipx install esphome==2025.5.2`. |
 | **USB-to-serial driver** | Waveshare ESP32-S3-Touch-LCD-1.28-B uses a CH343P chip. macOS auto-detects (look for `/dev/cu.usbmodem*`). Windows: install the [WCH CH343 driver](https://www.wch-ic.com/downloads/CH343SER_ZIP.html). Linux: kernel 5.9+ has it built in. |
 | **Linux serial port group** | Linux only: `sudo usermod -aG dialout $USER` then **log out and back in** so the new group membership takes effect. Without this, `esphome run` fails with "Permission denied: '/dev/ttyUSB0'" or similar. |
 | **Decent USB-C power supply** | The whole stack (LCD backlight + WiFi + BLE + LIS3DH + RCWL + ESP-S3) draws up to ~500 mA peak. A wall-wart marked 5 V / 1 A is fine. Junky 5 V / 500 mA supplies cause brownout reboot loops that look like firmware bugs but aren't. |

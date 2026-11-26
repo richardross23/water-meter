@@ -431,6 +431,16 @@ globals:
     type: float
     initial_value: '0.0f'
     restore_value: true
+  # Grind advice from the shot logger (coffee/grind/advice) and the shot it
+  # was worked out after. The post-shot screen only shows it for that shot.
+  - id: grind_advice_shot
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: grind_advice_text
+    type: std::string
+    initial_value: '""'
+    restore_value: false
 
   # BLE / scale presence
   - id: last_acaia_activity_ms
@@ -520,6 +530,23 @@ mqtt:
             }
             coffee_telemetry::persist_delete((uint32_t) shot_id_l);
           });
+        // Grind advice, published (retained) by the shot logger after each
+        // saved shot: hold, or a step finer or coarser from the shot-time trend.
+        id(mqtt_client).subscribe_json(
+          "coffee/grind/advice",
+          [](const std::string &topic, JsonObject root) {
+            const char *shot = root["shot_id"] | "";
+            const char *advice = root["advice"] | "";
+            int step = root["step_um"] | 0;
+            std::string text;
+            if (strcmp(advice, "hold") == 0) {
+              text = "hold";
+            } else if (strcmp(advice, "finer") == 0 || strcmp(advice, "coarser") == 0) {
+              text = std::to_string(step) + "µm " + advice;
+            }
+            id(grind_advice_shot) = strtoul(shot, nullptr, 10);
+            id(grind_advice_text) = text;
+          }, 1);
     # CRITICAL DELAY — ESPHome's MQTT on_connect trigger fires from
     # the backend's MQTT_EVENT_CONNECTED handler BEFORE the next loop
     # tick where MQTTClientComponent.state_ is set to CONNECTED.
@@ -908,21 +935,15 @@ interval:
                        elapsed, id(latest_flow_g_s));
             } else { // 4 = DONE
               float duration = (id(last_pump_off_ms) - id(shot_start_ms)) / 1000.0f;
-              // Grind advice based on duration alone. Dose comes from
-              // the GBW grinder and is backfilled dashboard-side, so
-              // brew ratio isn't available on-device. Duration alone is
-              // good enough as a hint for the next shot:
-              //   < 22 s → too fast, grind finer for more resistance
-              //   22-32 s → in the standard barista target window
-              //   > 32 s → too slow, grind coarser
-              // Wrong on intentional outliers (ristretto/lungo) but right
-              // most of the time. Replace if a smarter verdict ever lands
-              // dashboard-side and gets pushed back to the firmware.
-              const char *advice;
-              if (duration < 22.0f)      advice = "FINER";
-              else if (duration > 32.0f) advice = "COARSER";
-              else                       advice = "GOOD";
-              snprintf(buf, sizeof(buf), "%.1fs  %s", duration, advice);
+              // Grind advice comes from the shot logger, which trends shot
+              // time over the last couple of mornings instead of judging one
+              // shot. It lands a second or two after the shot is saved; until
+              // then, or without the NAS, the time shows alone.
+              if (id(grind_advice_shot) == id(shot_start_ms) && !id(grind_advice_text).empty()) {
+                snprintf(buf, sizeof(buf), "%.1fs  %s", duration, id(grind_advice_text).c_str());
+              } else {
+                snprintf(buf, sizeof(buf), "%.1fs", duration);
+              }
             }
             return buf;
       - lvgl.label.update:
@@ -1918,7 +1939,7 @@ font:
   - file: "gfonts://Inter@400"
     id: font_small
     size: 22
-    glyphs: "0123456789 .~%/-ACDEFGILNORSUYaefghilnoprstu"
+    glyphs: "0123456789 .~%/-ACDEFGILNORSUYacdefghilmnoprstuµ"
   # Diagnostic page font — JetBrains Mono for that aligned, technical
   # readout feel. Mono ensures columns line up across rows.
   - file: "gfonts://JetBrains+Mono@400"

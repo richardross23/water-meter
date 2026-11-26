@@ -6,6 +6,20 @@ Reverse-chronological. Dates are local (Australia/Sydney).
 > sensor that has since been replaced by the RCWL-9610 ultrasonic — see
 > the 2026-05-05 entry. Old entries are kept for historical interest.
 
+## 2026-11-26
+
+- **Grind advice from the shot trend.** The post-shot screen used to judge each
+  shot on its own against 22-32 s (GOOD, FINER, COARSER). It now shows the
+  advice the coffee-telemetry shot logger publishes on `coffee/grind/advice`:
+  hold, or a 2 or 4 µm step finer or coarser once shot time has drifted from
+  the target for about two mornings. It only shows advice tagged with the shot
+  just pulled; otherwise the time shows alone. The idle screen still says READY.
+- **Build with ESPHome 2025.5.2.** That is the release the dial runs. 2026.4 and
+  later don't build yet: they leave Arduino's bundled SPI and Wire libraries out
+  (the QMI8658 component's SensorLib needs both), and 2026.5 runs ESP-IDF's web
+  server on ESP32, which the raw-capture download routes in
+  `coffee_raw_capture.h` don't support.
+
 ## 2026-05-05
 
 - **Modular package refactor.** Split the monolithic `coffee-tank.yaml` into

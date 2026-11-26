@@ -52,12 +52,15 @@ used for unrelated home automation messages without collisions.
 | `coffee/water/pct`           | yes    | on change | Water tank percentage (already exposed via the API; mirrored here for grinder + scale services to read) |
 | `coffee/grinder/last`        | yes    | once per grind | Newest grind seen by the grinder bridge; the receiver attaches it to the next shot |
 | `coffee/grinder/report`      | yes    | once a day    | Morning sync result, pushed to a phone by Home Assistant |
+| `coffee/grind/advice`        | yes    | once per shot | Trend-based grind advice for the shot just saved; this firmware subscribes and shows it on the post-shot screen |
 
 `retain: yes` on connection-state and tank-pct topics so a fresh
 subscriber gets the current state immediately. The `coffee/grinder/*`
 topics come from the grinder bridge in
 [coffee-telemetry](https://github.com/richardross23/coffee-telemetry/blob/main/tools/README.md#live-sync),
-not from this firmware.
+not from this firmware. `coffee/grind/advice` comes from that repo's shot
+logger; see its
+[docs/grind-advice.md](https://github.com/richardross23/coffee-telemetry/blob/main/docs/grind-advice.md).
 
 ## Message schemas
 
