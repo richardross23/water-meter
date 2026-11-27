@@ -939,7 +939,10 @@ interval:
               snprintf(buf, sizeof(buf), "%.1fs  %.1fg/s",
                        elapsed, id(latest_flow_g_s));
             } else { // 4 = DONE
-              float duration = (id(last_pump_off_ms) - id(shot_start_ms)) / 1000.0f;
+              // The time frozen when the shot was saved. last_pump_off_ms
+              // moves on any later pump run in this window (a boiler refill
+              // after steaming showed 84.0 s for a 31.7 s shot).
+              float duration = id(last_shot_duration_s_persist);
               // Grind advice comes from the shot logger, which trends shot
               // time over the last couple of mornings instead of judging one
               // shot. It lands a second or two after the shot is saved; until

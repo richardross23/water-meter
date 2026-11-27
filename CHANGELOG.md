@@ -13,6 +13,10 @@ Reverse-chronological. Dates are local (Australia/Sydney).
   the subtitle's height (about 157 px). The advice now reads HOLD, `+6µm`
   (coarser: the grinder reading goes up) or `−6µm` (finer), about 132 px with
   the time. The small font gains H, + and −.
+- **Post-shot time no longer jumps.** The DONE screen worked the time out
+  afresh from the latest pump-off, so a boiler refill within its minute showed
+  84.0 s for a 31.7 s shot. It now shows the duration frozen when the shot is
+  saved, the same figure the shot logger gets.
 
 ## 2026-11-26
 
