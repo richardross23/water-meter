@@ -69,6 +69,10 @@ Anything that changes how vibration reaches the LIS3DH moves the pump signal, an
 
 With the threshold still at 0.020 g the pump sat right on it, so one shot never registered and another was logged as starting 4.5 s after the pump did (23.1 s instead of about 27.6 s). Replaying the three captures, a threshold from 0.012 to 0.015 g engages about 3 s after pump-on every time. **Calibrate Pump** would pick about 0.009 g (0.6 of the lowest 10%), which puts the disengage level (half the threshold) under the background, so pump-off would be detected late and false starts become likelier: set the threshold by hand instead.
 
+Three short flushes on 12/12/26, read from the 1 Hz Accel Magnitude feed, agreed: single readings of about 0.017 g with the pump on, the same as the shots that morning, against 0 to 0.007 g at rest.
+
+The LIS3DH readings come in 4 mg steps per axis (every small magnitude is 4, 5.7, 6.9, 8 mg and so on), although `CTRL_REG4` asks for high-resolution mode at 1 mg per step. Before the deadening that didn't matter; at about 0.019 g the pump is only four or five steps above zero. Why the chip isn't giving 1 mg steps hasn't been checked.
+
 ## Re-calibration
 
 If you move the sensor or reseat its mount, the anchors will shift. Use the runtime capture buttons (TL;DR section above) — no YAML edit, no reflash needed. The new values persist across reboots via `restore_value: true` on the `tank_cal_d_empty_mm` and `tank_cal_d_50_mm` number entities.
