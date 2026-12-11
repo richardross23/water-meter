@@ -57,6 +57,18 @@ Thresholds are exposed as `number:` entities via the ESPHome web server at the d
 - **Full Display Threshold (%)** — lower = FULL kicks in earlier
 - **Pump Threshold** — engage threshold for the LIS3DH envelope (not tank-related, but lives on the same page)
 
+## Pump threshold after changes to the machine
+
+Anything that changes how vibration reaches the LIS3DH moves the pump signal, and the threshold has to follow. Sound deadening fitted inside the panels on 11/12/26 cut the pump's envelope (100 ms RMS, g) by about three times:
+
+| | Before (30/11 to 11/12/26) | After (3 captures, 11 to 12/12/26) |
+|---|---|---|
+| Pump running, median | 0.035 to 0.091 | 0.018 to 0.020 |
+| Pump running, lowest 10% | 0.024 to 0.075 | about 0.014 |
+| Background, median | 0.006 to 0.012 | about 0.005 |
+
+With the threshold still at 0.020 g the pump sat right on it, so one shot never registered and another was logged as starting 4.5 s after the pump did (23.1 s instead of about 27.6 s). Replaying the three captures, a threshold from 0.012 to 0.015 g engages about 3 s after pump-on every time. **Calibrate Pump** would pick about 0.009 g (0.6 of the lowest 10%), which puts the disengage level (half the threshold) under the background, so pump-off would be detected late and false starts become likelier: set the threshold by hand instead.
+
 ## Re-calibration
 
 If you move the sensor or reseat its mount, the anchors will shift. Use the runtime capture buttons (TL;DR section above) — no YAML edit, no reflash needed. The new values persist across reboots via `restore_value: true` on the `tank_cal_d_empty_mm` and `tank_cal_d_50_mm` number entities.
